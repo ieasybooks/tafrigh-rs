@@ -62,6 +62,7 @@ pub enum Backend {
     Cohere(Box<CohereRun>),
     #[cfg(feature = "audar")]
     Audar(Box<AudarRun>),
+    Tinyasr(usize),
     Youtube(YoutubeCaptions),
 }
 
@@ -192,6 +193,37 @@ fn check_backend_options(transcriber: Transcriber, typed: &Typed) -> Result<(), 
                 "--wit-audio",
             ],
         ),
+        Transcriber::Tinyasr => (
+            "tinyasr",
+            &[
+                "--vad",
+                "--max-chunk",
+                "--merge",
+                "--vad-threshold",
+                "--min-speech-ms",
+                "--min-silence-ms",
+                "--speech-pad-ms",
+                "--pad",
+                "--pad-noise",
+                "--resend-gaps",
+                "--on-chunk-error",
+                "--wit-token",
+                "--wit-rps",
+                "--wit-concurrency",
+                "--wit-attempts",
+                "--wit-max-audio",
+                "--wit-endpoint",
+                "--wit-api-url",
+                "--wit-api-version",
+                "--wit-audio",
+                "--ffmpeg",
+                "--ffprobe",
+                "--audar-mmproj",
+                "--model",
+                "--model-dir",
+                "--cohere-batch-size",
+            ],
+        ),
         Transcriber::Youtube => (
             "youtube",
             &[
@@ -267,6 +299,27 @@ impl Run {
                 return Err(ValidationError::field("--transcriber").value("audar").reason(
                     "this build of tafrigh doesn't include Audar; reinstall with `cargo install tafrigh-cli --features audar`",
                 ));
+            }
+            Transcriber::Tinyasr => {
+                if args
+                    .language
+                    .as_deref()
+                    .is_some_and(|language| language != "ar")
+                {
+                    return Err(ValidationError::field("--language").reason("TinyASR uses ar"));
+                }
+                if !matches!(args.models.device.as_str(), "auto" | "cpu") {
+                    return Err(
+                        ValidationError::field("--device").reason("TinyASR runs on the CPU")
+                    );
+                }
+                let threads = args.models.threads.unwrap_or(2);
+                if !(1..=64).contains(&threads) {
+                    return Err(
+                        ValidationError::field("--threads").reason("TinyASR accepts 1–64 threads")
+                    );
+                }
+                Backend::Tinyasr(threads)
             }
             Transcriber::Youtube => Backend::Youtube(youtube(args)?),
         };
@@ -893,7 +946,9 @@ mod tests {
             super::Backend::Cohere(cohere) => cohere.audio,
             #[cfg(feature = "audar")]
             super::Backend::Audar(audar) => audar.audio,
-            super::Backend::Youtube(_) => panic!("expected an audio backend"),
+            super::Backend::Tinyasr(_) | super::Backend::Youtube(_) => {
+                panic!("expected a chunked audio backend")
+            }
         };
         (audio.chunks.max_chunk, audio.chunks.merge)
     }

@@ -3,7 +3,7 @@
 - **License:** MIT
 - **Repository:** https://github.com/ieasybooks/tafrigh-rs
 
-Transcribe with Wit.ai, Cohere Transcribe Arabic or Audar, or retrieve existing YouTube captions.
+Transcribe with Wit.ai, Cohere Transcribe Arabic, Audar or TinyASR, or retrieve existing YouTube captions.
 
 Transcription is the default command. Use completions to set up your shell, or spec to export the CLI definition for documentation and other Usage tools.
 
@@ -40,7 +40,7 @@ tafrigh completions zsh --install
 
 - **Usage:** `tafrigh transcribe <FLAGS> <INPUT>…`
 
-Transcribe with Wit.ai, Cohere Transcribe Arabic or Audar, or retrieve existing YouTube captions.
+Transcribe with Wit.ai, Cohere Transcribe Arabic, Audar or TinyASR, or retrieve existing YouTube captions.
 
 Inputs can be media files, folders of media files, or URLs (videos, playlists, channels; anything yt-dlp supports). The youtube transcriber accepts only YouTube URLs and existing captions in --language; it never recognizes audio.
 
@@ -50,8 +50,8 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 ### Flags
 - **`--transcriber <BACKEND>`** — Backend to use for the entire run. Required; no automatic switching.
 
-  **Choices:** `wit`, `cohere`, `audar`, `youtube`
-- **`-l --language <LANG>`** — YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists. Prefers manual captions, then original automatic captions; never translates. Wit: language of the apps; detected from the tokens when omitted. Cohere: ar (the default; also handles Arabic-English code-switching) or en. Audar: ar (Arabic, the only supported language).
+  **Choices:** `wit`, `cohere`, `audar`, `tinyasr`, `youtube`
+- **`-l --language <LANG>`** — YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists. Prefers manual captions, then original automatic captions; never translates. Wit: language of the apps; detected from the tokens when omitted. Cohere: ar (the default; also handles Arabic-English code-switching) or en. Audar and TinyASR: ar (Arabic, the only supported language).
 - **`-r --recursive`** — Include media in subdirectories. Directory symlinks are not followed.
 - **`-q --quiet`** — Hide progress bars.
 - **`-v --verbose`** — More logging (-v debug, -vv trace). RUST_LOG overrides.
@@ -144,7 +144,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 
   **Default:** `auto`
 - **`--cohere-batch-size <N>`** — Maximum chunks in a Cohere GPU batch (1–64; default 8). CPU processes one at a time.
-- **`--threads <N>`** — Native inference threads, at most the available CPU parallelism and 512. Omitted or 0: Cohere GPU uses available CPUs minus two (at least one), CPU at most eight. Audar uses all available CPUs for decoding, prefill and audio encoding.
+- **`--threads <N>`** — Native inference threads, at most the available CPU parallelism and 512. Omitted or 0: Cohere GPU uses available CPUs minus two (at least one), CPU at most eight. Audar uses all available CPUs for decoding, prefill and audio encoding. TinyASR defaults to 2 threads and accepts 1–64.
 - **`--model-dir <DIR>`** — Where downloaded models are kept [default: tafrigh/models in the user cache folder, such as ~/.cache/tafrigh/models on Linux or ~/Library/Caches/tafrigh/models on macOS].
 
 ### Downloads and tools
@@ -210,7 +210,7 @@ tafrigh transcribe https://www.youtube.com/watch?v=VIDEO_ID --transcriber youtub
 ```
 
 Wit requires ffmpeg and Wit tokens. Cohere and Audar require ffmpeg and download their models on first use.
-YouTube captions require yt-dlp, without audio processing.
+TinyASR requires the separately installed tinyasr CLI. YouTube captions require yt-dlp.
 URLs require yt-dlp; YouTube may also need a JavaScript runtime such as Deno.
 
 Use @FILE to read options and inputs from a file of shell-style words; @@ escapes a literal @.

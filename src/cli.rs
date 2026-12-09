@@ -12,13 +12,13 @@ use usage_rs::ValueEnum;
 /// Tool requirements and reusable argument-file syntax.
 const HELP_FOOTER: &str = "\
 Wit requires ffmpeg and Wit tokens. Cohere and Audar require ffmpeg and download their models on first use.
-YouTube captions require yt-dlp, without audio processing.
+TinyASR requires the separately installed tinyasr CLI. YouTube captions require yt-dlp.
 URLs require yt-dlp; YouTube may also need a JavaScript runtime such as Deno.
 
 Use @FILE to read options and inputs from a file of shell-style words; @@ escapes a literal @.
 Boolean transcription flags accept a --no- prefix, such as --no-merge, to override presets.";
 
-/// Transcribe with Wit.ai, Cohere Transcribe Arabic or Audar, or retrieve existing YouTube captions.
+/// Transcribe with Wit.ai, Cohere Transcribe Arabic, Audar or TinyASR, or retrieve existing YouTube captions.
 ///
 /// Transcription is the default command. Use completions to set up your shell, or
 /// spec to export the CLI definition for documentation and other Usage tools.
@@ -84,7 +84,7 @@ pub struct Completions {
     pub dry_run: bool,
 }
 
-/// Transcribe with Wit.ai, Cohere Transcribe Arabic or Audar, or retrieve existing YouTube captions.
+/// Transcribe with Wit.ai, Cohere Transcribe Arabic, Audar or TinyASR, or retrieve existing YouTube captions.
 ///
 /// Inputs can be media files, folders of media files, or URLs (videos, playlists,
 /// channels; anything yt-dlp supports). The youtube transcriber accepts only YouTube
@@ -115,7 +115,7 @@ pub struct Args {
     /// Prefers manual captions, then original automatic captions; never translates.
     /// Wit: language of the apps; detected from the tokens when omitted.
     /// Cohere: ar (the default; also handles Arabic-English code-switching) or en.
-    /// Audar: ar (Arabic, the only supported language).
+    /// Audar and TinyASR: ar (Arabic, the only supported language).
     #[usage(short = 'l', long, value_name = "LANG")]
     pub language: Option<String>,
 
@@ -157,6 +157,8 @@ pub enum Transcriber {
     Cohere,
     /// Recognize Arabic on this machine with Audar-ASR V1; requires ffmpeg and the audar feature.
     Audar,
+    /// Recognize Arabic on the CPU with the separately installed TinyASR CLI.
+    Tinyasr,
     /// Retrieve existing YouTube captions; missing captions fail the item.
     Youtube,
 }
@@ -427,6 +429,7 @@ pub struct Models {
     /// Native inference threads, at most the available CPU parallelism and 512. Omitted or 0:
     /// Cohere GPU uses available CPUs minus two (at least one), CPU at most eight.
     /// Audar uses all available CPUs for decoding, prefill and audio encoding.
+    /// TinyASR defaults to 2 threads and accepts 1–64.
     #[usage(long, value_name = "N")]
     pub threads: Option<usize>,
 

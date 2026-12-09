@@ -25,7 +25,7 @@ From this checkout, `mise install ffmpeg yt-dlp` installs the latest stable ffmp
 
 ## Usage
 
-Choose `--transcriber wit`, `cohere`, `audar` or `youtube` explicitly for each run. Backends never switch automatically.
+Choose `--transcriber wit`, `cohere`, `audar`, `tinyasr` or `youtube` explicitly for each run. Backends never switch automatically.
 
 For Wit, create an app on [wit.ai](https://wit.ai) in the language you want to transcribe, then copy its **Client Access Token** from the app's settings. You can supply multiple tokens from apps using the same language to increase throughput.
 
@@ -36,6 +36,15 @@ tafrigh lecture.mp3 --transcriber wit
 tafrigh lectures/ --transcriber wit -r -o transcripts -f srt,txt
 tafrigh "https://www.youtube.com/playlist?list=…" --transcriber wit --skip-existing
 ```
+
+TinyASR transcribes Arabic on the CPU and includes word timings. Install the [TinyASR CLI](https://github.com/yshalsager/tinyasr-python) separately with Python 3.12+ and make it available on `PATH`:
+
+```sh
+pip install --only-binary=:all: tinyasr==0.1.0
+tafrigh lecture.mp3 --transcriber tinyasr --threads 2 -f srt,txt
+```
+
+TinyASR downloads and caches its Arabic and voice activity models on first use. Local files can be transcribed offline after that. TinyASR handles audio segmentation itself. The engine and models are [GPL-3.0-or-later](https://github.com/dkaraush/tinyasr#license) and are installed separately.
 
 Cohere Transcribe Arabic runs on your machine, on its GPU when there is one. The first run downloads the model: 2.4 GB for the default `q8_0`, or 1.6 GB for the smallest, `q4_k_m`.
 

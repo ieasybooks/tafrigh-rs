@@ -4,6 +4,7 @@
 mod cli;
 mod command;
 mod setup;
+mod tinyasr;
 mod ui;
 
 use std::process::ExitCode;
@@ -149,6 +150,10 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
             let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
                 .with_decoder(audio.decoder);
             Tafrigh::builder(transcriber)
+        }
+        Backend::Tinyasr(threads) => {
+            setup::check_tools(None, needs_ytdlp.then_some(&run.ytdlp)).await?;
+            Tafrigh::builder(tinyasr::TinyAsr::new(threads).await?)
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;
