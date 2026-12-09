@@ -11,6 +11,7 @@ pub struct TinyAsr {
 impl TinyAsr {
     pub async fn new(threads: usize) -> anyhow::Result<Self> {
         let output = Command::new("tinyasr")
+            .kill_on_drop(true)
             .arg("--help")
             .output()
             .await
@@ -87,8 +88,11 @@ fn segments(json: &[u8]) -> Result<Vec<Segment>> {
         for TimedWord { word, join } in piece.words {
             if let Some(segment) = segments.last_mut().filter(|_| join) {
                 segment.text.push_str(&word.text);
-                segment.end = word.end;
-                segment.words.push(word);
+                segment.end = segment.end.max(word.end);
+                if let Some(previous) = segment.words.last_mut() {
+                    previous.text.push_str(&word.text);
+                    previous.end = segment.end;
+                }
             } else {
                 segments.push(Segment {
                     start: word.start,
@@ -118,6 +122,9 @@ mod tests {
         .unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].text, "word.");
+        assert_eq!(result[0].words.len(), 1);
+        assert_eq!(result[0].words[0].text, "word.");
+        assert_eq!(result[0].words[0].end.to_bits(), 0.9_f64.to_bits());
         assert_eq!(result[0].start.to_bits(), 0.4_f64.to_bits());
         assert_eq!(result[0].end.to_bits(), 0.9_f64.to_bits());
         assert_eq!(result[1].words[0].start.to_bits(), 1.1_f64.to_bits());

@@ -1337,3 +1337,63 @@ fn other_backends_reject_the_audar_projector_flag() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn tinyasr_keeps_joined_words_and_continues_after_a_failed_item() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("tinyasr");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+[ "$1" = --help ] && exit 0
+[ "$#" -eq 10 ] && [ "$1" = transcribe ] && [ "$2" = --model ] &&
+[ "$3" = ar ] && [ "$4" = --language ] && [ "$5" = ar ] && [ "$6" = --json ] &&
+[ "$7" = --threads ] && [ "$8" = 2 ] && [ "$9" = -- ] || exit 10
+case "${10}" in
+    *'failed audio.wav') printf 'decoder failed\n' >&2; exit 1 ;;
+    *'good audio.wav') printf '%s\n' '{"pieces":[{"words":[{"text":"سلام","start":0.4,"end":0.8,"join":false},{"text":"!","start":0.8,"end":0.9,"join":true}]}]}' ;;
+    *) exit 11 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let failed = dir.path().join("failed audio.wav");
+    let good = dir.path().join("good audio.wav");
+    for input in [&failed, &good] {
+        std::fs::File::create(input).unwrap();
+    }
+    let output = command()
+        .env("PATH", dir.path())
+        .args([&failed, &good])
+        .args([
+            "--transcriber",
+            "tinyasr",
+            "--threads",
+            "0",
+            "--words",
+            "-f",
+            "srt,txt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("decoder failed"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!failed.with_extension("srt").exists());
+    assert_eq!(
+        std::fs::read_to_string(good.with_extension("txt")).unwrap(),
+        "سلام!\n",
+    );
+    let srt = std::fs::read_to_string(good.with_extension("srt")).unwrap();
+    let word_srt = std::fs::read_to_string(dir.path().join("good audio.words.srt")).unwrap();
+    assert_eq!(word_srt, srt);
+    assert!(word_srt.contains("00:00:00,400 --> 00:00:00,900\nسلام!"));
+}

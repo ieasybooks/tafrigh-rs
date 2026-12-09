@@ -144,7 +144,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 
   **Default:** `auto`
 - **`--cohere-batch-size <N>`** — Maximum chunks in a Cohere GPU batch (1–64; default 8). CPU processes one at a time.
-- **`--threads <N>`** — Native inference threads, at most the available CPU parallelism and 512. Omitted or 0: Cohere GPU uses available CPUs minus two (at least one), CPU at most eight. Audar uses all available CPUs for decoding, prefill and audio encoding. TinyASR defaults to 2 threads and accepts 1–64.
+- **`--threads <N>`** — Native inference threads, at most the available CPU parallelism and 512. Omitted or 0: Cohere GPU uses available CPUs minus two (at least one), CPU at most eight. Audar uses all available CPUs for decoding, prefill and audio encoding. TinyASR uses 2 threads when omitted or 0 and accepts explicit counts from 1–64.
 - **`--model-dir <DIR>`** — Where downloaded models are kept [default: tafrigh/models in the user cache folder, such as ~/.cache/tafrigh/models on Linux or ~/Library/Caches/tafrigh/models on macOS].
 
 ### Downloads and tools

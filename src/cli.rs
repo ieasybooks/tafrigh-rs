@@ -429,7 +429,7 @@ pub struct Models {
     /// Native inference threads, at most the available CPU parallelism and 512. Omitted or 0:
     /// Cohere GPU uses available CPUs minus two (at least one), CPU at most eight.
     /// Audar uses all available CPUs for decoding, prefill and audio encoding.
-    /// TinyASR defaults to 2 threads and accepts 1–64.
+    /// TinyASR uses 2 threads when omitted or 0 and accepts explicit counts from 1–64.
     #[usage(long, value_name = "N")]
     pub threads: Option<usize>,
 

@@ -14,7 +14,7 @@ tafrigh "https://www.youtube.com/watch?v=…" --transcriber youtube --language a
 
 ## YouTube captions
 
-Every transcription command requires an explicit backend: `--transcriber wit`, `cohere`, `audar` or `youtube`. YouTube retrieves existing captions through yt-dlp and requires `--language` with one exact language code, such as `ar` or `en-US`. It accepts YouTube video, playlist and channel URLs. It does not require Wit tokens, ffmpeg or Silero, and does not download audio.
+Every transcription command requires an explicit backend: `--transcriber wit`, `cohere`, `audar`, `tinyasr` or `youtube`. YouTube retrieves existing captions through yt-dlp and requires `--language` with one exact language code, such as `ar` or `en-US`. It accepts YouTube video, playlist and channel URLs. It does not require Wit tokens, ffmpeg or Silero, and does not download audio.
 
 ```sh
 tafrigh "https://www.youtube.com/watch?v=…" --transcriber youtube --language ar -f txt,srt
@@ -29,6 +29,14 @@ Caption cues are converted into the same segments used by all six output formats
 Outputs use `<video id>.<format>`, such as `VIDEO_ID.txt` and `VIDEO_ID.words.srt`, with no backend or language suffix. Without `-o`, they go in `--download-dir` or the current directory. With `-o`, they go directly into that output directory. Raw JSON3 and intermediate metadata are temporary; custom yt-dlp output templates do not rename the final transcripts. Samples retain the YouTube link and leave the local media file column empty.
 
 Pass cookies, JavaScript runtime settings and playlist selection through `--yt-dlp-args`. Caption retrieval enforces its download mode, selected track and temporary output paths after those arguments. The YouTube backend rejects explicit audio-processing and Wit options, `--recursive`, `--ffmpeg` and `--ffprobe`, including their negated forms where available.
+
+## TinyASR
+
+`--transcriber tinyasr` runs Arabic transcription on the CPU through the separately installed [TinyASR Python CLI](https://github.com/yshalsager/tinyasr-python). Version 0.1.0 publishes wheels for CPython 3.12+ on Linux x86-64 with glibc 2.28+ and macOS arm64 14+. Install it with `pip install --only-binary=:all: tinyasr==0.1.0` and put the executable on `PATH`.
+
+TinyASR downloads and caches the Arabic and voice activity models on first use. Subsequent local transcription can run offline. Tafrigh starts TinyASR once per recording, so each process loads the model and buffers the decoded audio in memory. Long recordings may require more memory. TinyASR handles speech detection itself. Use `--min-words 5` for longer subtitle cues and `--words` for word timings. Omit `--threads` or pass `0` to use two CPU threads.
+
+The [TinyASR engine and models](https://github.com/dkaraush/tinyasr#license) and the [Python CLI source](https://github.com/yshalsager/tinyasr-python) are GPL-3.0-or-later. Tafrigh invokes the CLI as a separate program. The Tafrigh fork source is published under its [MIT license](../LICENSE). The source release includes the Tafrigh adapter and links to the separately distributed TinyASR sources and weights.
 
 ## Cohere Transcribe Arabic
 

@@ -312,11 +312,14 @@ impl Run {
                         ValidationError::field("--device").reason("TinyASR runs on the CPU")
                     );
                 }
-                let threads = args.models.threads.unwrap_or(2);
+                let threads = args
+                    .models
+                    .threads
+                    .filter(|&threads| threads != 0)
+                    .unwrap_or(2);
                 if !(1..=64).contains(&threads) {
-                    return Err(
-                        ValidationError::field("--threads").reason("TinyASR accepts 1–64 threads")
-                    );
+                    return Err(ValidationError::field("--threads")
+                        .reason("TinyASR accepts 0 (automatic) or 1–64 threads"));
                 }
                 Backend::Tinyasr(threads)
             }
