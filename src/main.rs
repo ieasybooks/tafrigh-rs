@@ -151,9 +151,9 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
                 .with_decoder(audio.decoder);
             Tafrigh::builder(transcriber)
         }
-        Backend::Tinyasr(threads) => {
+        Backend::Tinyasr(options) => {
             setup::check_tools(None, needs_ytdlp.then_some(&run.ytdlp)).await?;
-            Tafrigh::builder(tinyasr::TinyAsr::new(threads).await?)
+            Tafrigh::builder(tinyasr::TinyAsr::new(options).await?)
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;

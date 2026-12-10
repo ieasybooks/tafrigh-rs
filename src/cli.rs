@@ -12,7 +12,7 @@ use usage_rs::ValueEnum;
 /// Tool requirements and reusable argument-file syntax.
 const HELP_FOOTER: &str = "\
 Wit requires ffmpeg and Wit tokens. Cohere and Audar require ffmpeg and download their models on first use.
-TinyASR requires the separately installed tinyasr CLI. YouTube captions require yt-dlp.
+TinyASR requires the separately installed tinyasr-cli executable and ffmpeg. YouTube captions require yt-dlp.
 URLs require yt-dlp; YouTube may also need a JavaScript runtime such as Deno.
 
 Use @FILE to read options and inputs from a file of shell-style words; @@ escapes a literal @.
@@ -115,7 +115,8 @@ pub struct Args {
     /// Prefers manual captions, then original automatic captions; never translates.
     /// Wit: language of the apps; detected from the tokens when omitted.
     /// Cohere: ar (the default; also handles Arabic-English code-switching) or en.
-    /// Audar and TinyASR: ar (Arabic, the only supported language).
+    /// Audar: ar (Arabic, the only supported language).
+    /// TinyASR: a language supported by the selected model. Omit to let the model choose.
     #[usage(short = 'l', long, value_name = "LANG")]
     pub language: Option<String>,
 
@@ -157,7 +158,7 @@ pub enum Transcriber {
     Cohere,
     /// Recognize Arabic on this machine with Audar-ASR V1; requires ffmpeg and the audar feature.
     Audar,
-    /// Recognize Arabic on the CPU with the separately installed TinyASR CLI.
+    /// Recognize Arabic on the CPU with the separately installed tinyasr-cli executable.
     Tinyasr,
     /// Retrieve existing YouTube captions; missing captions fail the item.
     Youtube,
@@ -409,6 +410,7 @@ pub struct Models {
     /// Model variant or local .gguf decoder file. Cohere: bf16, f16, q8_0 (default), q6_k,
     /// q5_k_m or q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
     /// flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
+    /// TinyASR: recognition model ID (default ar).
     #[usage(long, value_name = "VARIANT|FILE", value_hint = usage_rs::ValueHint::FilePath)]
     pub model: Option<String>,
 
@@ -435,6 +437,7 @@ pub struct Models {
 
     /// Where downloaded models are kept [default: tafrigh/models in the user cache folder,
     /// such as ~/.cache/tafrigh/models on Linux or ~/Library/Caches/tafrigh/models on macOS].
+    /// TinyASR uses ./tinyasr-models unless this directory is set.
     #[usage(long, value_name = "DIR", value_hint = usage_rs::ValueHint::DirPath)]
     pub model_dir: Option<PathBuf>,
 }

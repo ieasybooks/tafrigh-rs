@@ -1344,17 +1344,19 @@ fn tinyasr_keeps_joined_words_and_continues_after_a_failed_item() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("tinyasr");
+    let script = dir.path().join("tinyasr-cli");
     std::fs::write(
         &script,
         r#"#!/bin/sh
-[ "$1" = --help ] && exit 0
-[ "$#" -eq 10 ] && [ "$1" = transcribe ] && [ "$2" = --model ] &&
-[ "$3" = ar ] && [ "$4" = --language ] && [ "$5" = ar ] && [ "$6" = --json ] &&
-[ "$7" = --threads ] && [ "$8" = 2 ] && [ "$9" = -- ] || exit 10
-case "${10}" in
-    *'failed audio.wav') printf 'decoder failed\n' >&2; exit 1 ;;
-    *'good audio.wav') printf '%s\n' '{"pieces":[{"words":[{"text":"سلام","start":0.4,"end":0.8,"join":false},{"text":"!","start":0.8,"end":0.9,"join":true}]}]}' ;;
+[ "$1" = --version ] && exit 0
+[ "$#" -eq 15 ] && [ "$1" = transcribe ] && [ "$2" = --model ] &&
+[ "$3" = ar ] && [ "$4" = --threads ] && [ "$5" = 2 ] && [ "$6" = --format ] &&
+[ "$7" = json ] && [ "$8" = --ffmpeg ] && [ "$9" = 'test ffmpeg' ] &&
+[ "${10}" = --language ] && [ "${11}" = ar ] && [ "${12}" = --model-dir ] &&
+[ "${13}" = 'model folder' ] && [ "${14}" = -- ] || exit 10
+case "${15}" in
+    *'failed audio.wav') printf 'decoder failed\n' >&2; exit 3 ;;
+    *'good audio.wav') printf '%s\n' '{"schema_version":1,"segments":[{"text":"سلام!","start":0.4,"end":0.9,"words":[{"text":"سلام!","start":0.4,"end":0.9}]}]}' ;;
     *) exit 11 ;;
 esac
 "#,
@@ -1375,6 +1377,12 @@ esac
             "tinyasr",
             "--threads",
             "0",
+            "--language",
+            "ar",
+            "--model-dir",
+            "model folder",
+            "--ffmpeg",
+            "test ffmpeg",
             "--words",
             "-f",
             "srt,txt",

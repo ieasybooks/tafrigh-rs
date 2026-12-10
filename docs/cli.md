@@ -51,7 +51,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 - **`--transcriber <BACKEND>`** — Backend to use for the entire run. Required; no automatic switching.
 
   **Choices:** `wit`, `cohere`, `audar`, `tinyasr`, `youtube`
-- **`-l --language <LANG>`** — YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists. Prefers manual captions, then original automatic captions; never translates. Wit: language of the apps; detected from the tokens when omitted. Cohere: ar (the default; also handles Arabic-English code-switching) or en. Audar and TinyASR: ar (Arabic, the only supported language).
+- **`-l --language <LANG>`** — YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists. Prefers manual captions, then original automatic captions; never translates. Wit: language of the apps; detected from the tokens when omitted. Cohere: ar (the default; also handles Arabic-English code-switching) or en. Audar: ar (Arabic, the only supported language). TinyASR: a language supported by the selected model. Omit to let the model choose.
 - **`-r --recursive`** — Include media in subdirectories. Directory symlinks are not followed.
 - **`-q --quiet`** — Hide progress bars.
 - **`-v --verbose`** — More logging (-v debug, -vv trace). RUST_LOG overrides.
@@ -138,14 +138,14 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
   **Default:** `20240304`
 
 ### Local models
-- **`--model <VARIANT|FILE>`** — Model variant or local .gguf decoder file. Cohere: bf16, f16, q8_0 (default), q6_k, q5_k_m or q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16, flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
+- **`--model <VARIANT|FILE>`** — Model variant or local .gguf decoder file. Cohere: bf16, f16, q8_0 (default), q6_k, q5_k_m or q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16, flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj. TinyASR: recognition model ID (default ar).
 - **`--audar-mmproj <FILE>`** — BF16 Audar audio encoder .gguf file, required only with a local --model decoder. Named variants download their matching encoder automatically.
 - **`--device <DEVICE>`** — Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu, gpu (fail without one), or gpu:N for the Nth GPU, counting from 0.
 
   **Default:** `auto`
 - **`--cohere-batch-size <N>`** — Maximum chunks in a Cohere GPU batch (1–64; default 8). CPU processes one at a time.
 - **`--threads <N>`** — Native inference threads, at most the available CPU parallelism and 512. Omitted or 0: Cohere GPU uses available CPUs minus two (at least one), CPU at most eight. Audar uses all available CPUs for decoding, prefill and audio encoding. TinyASR uses 2 threads when omitted or 0 and accepts explicit counts from 1–64.
-- **`--model-dir <DIR>`** — Where downloaded models are kept [default: tafrigh/models in the user cache folder, such as ~/.cache/tafrigh/models on Linux or ~/Library/Caches/tafrigh/models on macOS].
+- **`--model-dir <DIR>`** — Where downloaded models are kept [default: tafrigh/models in the user cache folder, such as ~/.cache/tafrigh/models on Linux or ~/Library/Caches/tafrigh/models on macOS]. TinyASR uses ./tinyasr-models unless this directory is set.
 
 ### Downloads and tools
 - **`--yt-dlp-args <ARGS>`** — Extra yt-dlp arguments, e.g. "--cookies cookies.txt --playlist-items 1-10".
@@ -210,7 +210,7 @@ tafrigh transcribe https://www.youtube.com/watch?v=VIDEO_ID --transcriber youtub
 ```
 
 Wit requires ffmpeg and Wit tokens. Cohere and Audar require ffmpeg and download their models on first use.
-TinyASR requires the separately installed tinyasr CLI. YouTube captions require yt-dlp.
+TinyASR requires the separately installed tinyasr-cli executable and ffmpeg. YouTube captions require yt-dlp.
 URLs require yt-dlp; YouTube may also need a JavaScript runtime such as Deno.
 
 Use @FILE to read options and inputs from a file of shell-style words; @@ escapes a literal @.

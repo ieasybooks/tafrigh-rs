@@ -62,8 +62,16 @@ pub enum Backend {
     Cohere(Box<CohereRun>),
     #[cfg(feature = "audar")]
     Audar(Box<AudarRun>),
-    Tinyasr(usize),
+    Tinyasr(TinyAsrRun),
     Youtube(YoutubeCaptions),
+}
+
+pub struct TinyAsrRun {
+    pub model: String,
+    pub language: Option<String>,
+    pub threads: usize,
+    pub model_dir: Option<std::path::PathBuf>,
+    pub ffmpeg: std::path::PathBuf,
 }
 
 /// How audio backends decode, segment and chunk recordings.
@@ -166,11 +174,8 @@ const TINYASR_UNUSED_OPTIONS: &[&str] = &[
     "--wit-api-url",
     "--wit-api-version",
     "--wit-audio",
-    "--ffmpeg",
     "--ffprobe",
     "--audar-mmproj",
-    "--model",
-    "--model-dir",
     "--cohere-batch-size",
 ];
 
@@ -300,13 +305,6 @@ impl Run {
                 ));
             }
             Transcriber::Tinyasr => {
-                if args
-                    .language
-                    .as_deref()
-                    .is_some_and(|language| language != "ar")
-                {
-                    return Err(ValidationError::field("--language").reason("TinyASR uses ar"));
-                }
                 if !matches!(args.models.device.as_str(), "auto" | "cpu") {
                     return Err(
                         ValidationError::field("--device").reason("TinyASR runs on the CPU")
@@ -321,7 +319,13 @@ impl Run {
                     return Err(ValidationError::field("--threads")
                         .reason("TinyASR accepts 0 (automatic) or 1–64 threads"));
                 }
-                Backend::Tinyasr(threads)
+                Backend::Tinyasr(TinyAsrRun {
+                    model: args.models.model.clone().unwrap_or_else(|| "ar".into()),
+                    language: args.language.clone(),
+                    threads,
+                    model_dir: args.models.model_dir.clone(),
+                    ffmpeg: args.tools.ffmpeg.clone(),
+                })
             }
             Transcriber::Youtube => Backend::Youtube(youtube(args)?),
         };

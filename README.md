@@ -37,14 +37,14 @@ tafrigh lectures/ --transcriber wit -r -o transcripts -f srt,txt
 tafrigh "https://www.youtube.com/playlist?list=…" --transcriber wit --skip-existing
 ```
 
-TinyASR transcribes Arabic on the CPU and includes word timings. Install the [TinyASR CLI](https://github.com/yshalsager/tinyasr-python) separately with Python 3.12+ and make it available on `PATH`:
+TinyASR transcribes on the CPU and includes word timings. Install the standalone [Rust TinyASR CLI](https://github.com/SuhaibAtef/tinyasr-cli) separately, make it available on `PATH`, and use its helper to download a model:
 
 ```sh
-pip install --only-binary=:all: tinyasr==0.1.0
+cargo install --git https://github.com/SuhaibAtef/tinyasr-cli --locked
 tafrigh lecture.mp3 --transcriber tinyasr --min-words 5 -f srt,txt
 ```
 
-TinyASR downloads and caches its Arabic and voice activity models on first use. Local files can be transcribed offline after that. [TinyASR setup, performance, and license information](docs/guide.md#tinyasr).
+Local files can be transcribed offline after model setup. [TinyASR setup, performance, and license information](docs/guide.md#tinyasr).
 
 Cohere Transcribe Arabic runs on your machine, on its GPU when there is one. The first run downloads the model: 2.4 GB for the default `q8_0`, or 1.6 GB for the smallest, `q4_k_m`.
 

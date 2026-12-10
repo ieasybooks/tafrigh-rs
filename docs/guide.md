@@ -32,11 +32,15 @@ Pass cookies, JavaScript runtime settings and playlist selection through `--yt-d
 
 ## TinyASR
 
-`--transcriber tinyasr` runs Arabic transcription on the CPU through the separately installed [TinyASR Python CLI](https://github.com/yshalsager/tinyasr-python). Version 0.1.0 publishes wheels for CPython 3.12+ on Linux x86-64 with glibc 2.28+ and macOS arm64 14+. Install it with `pip install --only-binary=:all: tinyasr==0.1.0` and put the executable on `PATH`.
+Install the [standalone Rust TinyASR CLI](https://github.com/SuhaibAtef/tinyasr-cli) separately and put `tinyasr-cli` and FFmpeg on `PATH`. From the CLI checkout, run `scripts/download-tinyasr-model.sh ar` or use `--list` to discover other models. The helper verifies the downloads and defaults to the `tinyasr-models` directory in the current working directory.
 
-TinyASR downloads and caches the Arabic and voice activity models on first use. Subsequent local transcription can run offline. Tafrigh starts TinyASR once per recording, so each process loads the model and buffers the decoded audio in memory. Long recordings may require more memory. TinyASR handles speech detection itself. Use `--min-words 5` for longer subtitle cues and `--words` for word timings. Omit `--threads` or pass `0` to use two CPU threads.
+```sh
+tafrigh lecture.mp3 --transcriber tinyasr --model ar --language ar --min-words 5 -f srt,txt
+```
 
-The [TinyASR engine and models](https://github.com/dkaraush/tinyasr#license) and the [Python CLI source](https://github.com/yshalsager/tinyasr-python) are GPL-3.0-or-later. Tafrigh invokes the CLI as a separate program. The Tafrigh fork source is published under its [MIT license](../LICENSE). The source release includes the Tafrigh adapter and links to the separately distributed TinyASR sources and weights.
+Tafrigh starts one CLI process per recording and reads its documented JSON output. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
+
+The adapter is part of MIT-licensed Tafrigh. The independent CLI, [TinyASR engine, and model weights](https://github.com/dkaraush/tinyasr#license) are distributed separately under GPL-3.0-or-later. Tafrigh communicates with the CLI through ordinary command-line arguments, local media files, and JSON. Tafrigh does not link or ship the TinyASR engine or weights.
 
 ## Cohere Transcribe Arabic
 
