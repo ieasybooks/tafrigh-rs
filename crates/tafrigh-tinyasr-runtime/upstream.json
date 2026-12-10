@@ -1,0 +1,25 @@
+{
+  "repository": "https://github.com/dkaraush/tinyasr",
+  "commit": "d3834d1ef2eaee087522bed93b2a01e93cf98518",
+  "version": "0.1.0",
+  "note": "src/ and LICENSE are byte-for-byte copies of these files at the commit; Cargo.toml, README.md and rustfmt.toml are local.",
+  "files": {
+    "src/compat.rs": "7e253cfd841d42ad96267958c445217c9b9b3f0c32c2d8e28ede5365667d78f7",
+    "src/fbank.rs": "25429086c4f476da693e99b495ab15d5752a4468e19309ac295decadb8c1e2b8",
+    "src/ffi.rs": "5b7feb068c3946ee9aaadd61d216f54e57e55dfe6d4fb7f296eb0d31fe5200a2",
+    "src/file.rs": "bec9e08e5999f7e48808a89b4b8741e0f62192fcfd3edc3b86ee7d8ad9a1e22e",
+    "src/kernels.rs": "0f0f39a106b0b0fd491e2f8a33f9c4790828623d368dceb597fd4df9efafa3dd",
+    "src/lib.rs": "bc5775df48040bceecb030a2683a140162938c5da79e7ff6460b5fff2ba4344b",
+    "src/model.rs": "c9601263700bde09f02786cdacc5687fb932ae79ff3ede2fb4a8612d6c292163",
+    "src/no_std_runtime.rs": "33009222938f7172063f71c39ee6827112b08f41ca6ffc5d94676c7a70f597e7",
+    "src/onnx.rs": "0317d82b2f81170f25415414efe17d28d341ffe9150f78d665255a1a03ee0245",
+    "src/par.rs": "69360ff86dbec885ec2b8eeac4d8b485bd925cd833b93b856b6d3f74372f38dc",
+    "src/pool.rs": "8b0870639a0a8e585ee5dd6ea7cbced7a91dcf51467026a9ef44b10749a32859",
+    "src/session.rs": "886f30b123fc57f70371d723e5c7a4b1a3deced9e52c087b97d4f717d00da789",
+    "src/text.rs": "538f5702b828b70be5bcc96e4f15687bdeb53fb42a9265d3ea7397c6f9819ece",
+    "src/tinypar.rs": "6d19398bb26621d38a14996dcdcac5d2c0ab2d5b8d8692a65259b27f4eda0a69",
+    "src/vad.rs": "9a2e7a04df13bf69a99930cf0276cfe38dc0016eac7b0ca67e5fd251a078f69d",
+    "src/zapformer.rs": "b534a932b6d573a50962b36894d81782a6bd345d53e673c10ccb2e136c54ab45",
+    "LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+  }
+}

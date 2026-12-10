@@ -1,6 +1,10 @@
-# The bindings and source archive are copied from the pinned upstream release.
+# Bindings, sources and archives copied byte for byte from pinned upstream releases.
 crates/tafrigh-transcribe/src/** linguist-vendored
 crates/tafrigh-transcribe/native/build.rs linguist-vendored
 crates/tafrigh-transcribe/native/*.crate binary linguist-vendored
+crates/tafrigh-llama/native/*.crate binary linguist-vendored
+crates/tafrigh-tinyasr-runtime/src/** linguist-vendored
+crates/tafrigh-tinyasr-runtime/LICENSE linguist-vendored
 # A unified diff represents an empty context line with a single space.
 crates/tafrigh-transcribe/native/patches/*.patch -whitespace text eol=lf
+crates/tafrigh-llama/native/patches/*.patch -whitespace text eol=lf

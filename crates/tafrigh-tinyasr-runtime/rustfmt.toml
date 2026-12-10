@@ -1,0 +1,2 @@
+# Upstream's formatting is kept as is, so updates stay byte-for-byte copies.
+disable_all_formatting = true

@@ -1,0 +1,29 @@
+[package]
+name = "tafrigh-tinyasr-runtime"
+description = "Pinned, unchanged TinyASR speech recognition library for tafrigh's TinyASR backend."
+version = "0.5.0"
+edition = "2024"
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+repository.workspace = true
+readme = "README.md"
+keywords = ["speech", "transcription", "asr", "arabic"]
+categories = ["multimedia::audio"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "upstream.json", "rustfmt.toml"]
+
+[lib]
+name = "tinyasr"
+
+[features]
+default = ["std"]
+std = []
+c-api = []
+
+# The source stays byte-for-byte upstream's, so the workspace's lints don't apply to it. The
+# workspace checks deny warnings from the command line, which overrides a blanket
+# `warnings = "allow"`, so the groups that fire are allowed by name.
+[lints.rust]
+unused = { level = "allow", priority = -1 }
+
+[lints.clippy]
+all = { level = "allow", priority = -1 }
