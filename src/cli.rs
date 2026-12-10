@@ -116,7 +116,7 @@ pub struct Args {
     /// Wit: language of the apps; detected from the tokens when omitted.
     /// Cohere: ar (the default; also handles Arabic-English code-switching) or en.
     /// Audar: ar (Arabic, the only supported language).
-    /// TinyASR: a language supported by the selected model. Omit to let the model choose.
+    /// TinyASR: ar for the default Arabic model. Other models choose a language when omitted.
     #[usage(short = 'l', long, value_name = "LANG")]
     pub language: Option<String>,
 

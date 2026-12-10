@@ -1377,8 +1377,6 @@ esac
             "tinyasr",
             "--threads",
             "0",
-            "--language",
-            "ar",
             "--model-dir",
             "model folder",
             "--ffmpeg",

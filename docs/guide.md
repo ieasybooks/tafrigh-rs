@@ -39,7 +39,7 @@ tafrigh lecture.mp3 --transcriber tinyasr -f srt,txt
 tafrigh lectures/ --transcriber tinyasr --model ar -r -o transcripts -f srt,txt
 ```
 
-Tafrigh starts one CLI process per recording and reads its documented JSON output. It finds `tinyasr-cli` on `PATH`. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
+Tafrigh starts one CLI process per recording and reads its documented JSON output. It finds `tinyasr-cli` on `PATH`. The default Arabic model uses `ar` unless you pass `--language`. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
 
 The adapter is part of MIT-licensed Tafrigh. The independent CLI, [TinyASR engine, and model weights](https://github.com/dkaraush/tinyasr#license) are distributed separately under GPL-3.0-or-later. Tafrigh communicates with the CLI through ordinary command-line arguments, local media files, and JSON. Tafrigh does not link or ship the TinyASR engine or weights.
 

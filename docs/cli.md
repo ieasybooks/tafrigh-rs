@@ -51,7 +51,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 - **`--transcriber <BACKEND>`** — Backend to use for the entire run. Required; no automatic switching.
 
   **Choices:** `wit`, `cohere`, `audar`, `tinyasr`, `youtube`
-- **`-l --language <LANG>`** — YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists. Prefers manual captions, then original automatic captions; never translates. Wit: language of the apps; detected from the tokens when omitted. Cohere: ar (the default; also handles Arabic-English code-switching) or en. Audar: ar (Arabic, the only supported language). TinyASR: a language supported by the selected model. Omit to let the model choose.
+- **`-l --language <LANG>`** — YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists. Prefers manual captions, then original automatic captions; never translates. Wit: language of the apps; detected from the tokens when omitted. Cohere: ar (the default; also handles Arabic-English code-switching) or en. Audar: ar (Arabic, the only supported language). TinyASR: ar for the default Arabic model. Other models choose a language when omitted.
 - **`-r --recursive`** — Include media in subdirectories. Directory symlinks are not followed.
 - **`-q --quiet`** — Hide progress bars.
 - **`-v --verbose`** — More logging (-v debug, -vv trace). RUST_LOG overrides.

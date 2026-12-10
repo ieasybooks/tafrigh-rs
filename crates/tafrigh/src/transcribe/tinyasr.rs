@@ -13,7 +13,7 @@ pub struct TinyAsrOptions {
     pub ffmpeg: PathBuf,
     /// Local `TinyASR` model ID.
     pub model: String,
-    /// Language code, or automatic selection within the model.
+    /// Language code. Defaults to ar for the Arabic model and automatic selection otherwise.
     pub language: Option<String>,
     /// Inference thread count. Zero selects the default of two.
     pub threads: usize,
@@ -47,6 +47,9 @@ impl TinyAsr {
         }
         if options.threads == 0 {
             options.threads = 2;
+        }
+        if options.language.is_none() && options.model == "ar" {
+            options.language = Some("ar".into());
         }
         let output = Command::new(&options.program)
             .kill_on_drop(true)
