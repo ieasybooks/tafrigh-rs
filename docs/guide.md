@@ -35,10 +35,11 @@ Pass cookies, JavaScript runtime settings and playlist selection through `--yt-d
 Install the [standalone Rust TinyASR CLI](https://github.com/SuhaibAtef/tinyasr-cli) separately and put `tinyasr-cli` and FFmpeg on `PATH`. From the CLI checkout, run `scripts/download-tinyasr-model.sh ar` or use `--list` to discover other models. The helper verifies the downloads and defaults to the `tinyasr-models` directory in the current working directory.
 
 ```sh
-tafrigh lecture.mp3 --transcriber tinyasr --model ar --language ar --min-words 5 -f srt,txt
+tafrigh lecture.mp3 --transcriber tinyasr -f srt,txt
+tafrigh lectures/ --transcriber tinyasr --model ar -r -o transcripts -f srt,txt
 ```
 
-Tafrigh starts one CLI process per recording and reads its documented JSON output. Use `--tinyasr-cli` or `TAFRIGH_TINYASR_CLI` to select a TinyASR executable outside PATH. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
+Tafrigh starts one CLI process per recording and reads its documented JSON output. It finds `tinyasr-cli` on `PATH`. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
 
 The adapter is part of MIT-licensed Tafrigh. The independent CLI, [TinyASR engine, and model weights](https://github.com/dkaraush/tinyasr#license) are distributed separately under GPL-3.0-or-later. Tafrigh communicates with the CLI through ordinary command-line arguments, local media files, and JSON. Tafrigh does not link or ship the TinyASR engine or weights.
 

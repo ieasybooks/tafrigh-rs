@@ -255,10 +255,6 @@ fn check_backend_options(transcriber: Transcriber, typed: &Typed) -> Result<(), 
             ],
         ),
     };
-    if transcriber != Transcriber::Tinyasr && typed.contains("tinyasr-cli") {
-        return Err(ValidationError::field("--tinyasr-cli")
-            .reason(format!("isn't used by --transcriber {backend}")));
-    }
     match unused
         .iter()
         .find(|option| typed.contains(&option["--".len()..]))
@@ -316,12 +312,12 @@ impl Run {
                         .reason("TinyASR accepts 0 (automatic) or 1–64 threads"));
                 }
                 Backend::Tinyasr(TinyAsrOptions {
-                    program: args.tools.tinyasr_cli.clone(),
                     model: args.models.model.clone().unwrap_or_else(|| "ar".into()),
                     language: args.language.clone(),
                     threads,
                     model_dir: args.models.model_dir.clone(),
                     ffmpeg: args.tools.ffmpeg.clone(),
+                    ..TinyAsrOptions::default()
                 })
             }
             Transcriber::Youtube => Backend::Youtube(youtube(args)?),
