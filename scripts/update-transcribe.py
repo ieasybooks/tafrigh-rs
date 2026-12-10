@@ -199,12 +199,19 @@ def generate(crate, version, work):
     requirement = safe_manifest["dependencies"]["transcribe-cpp-sys"]["version"]
     if requirement not in (version, "=" + version, "^" + version):
         raise ValueError("the safe release does not declare the matching sys version; inspect before upgrading")
+    if safe_manifest["dependencies"]["transcribe-cpp-types"]["version"] != "=" + version:
+        raise ValueError("the safe release does not pin the matching types version; inspect before upgrading")
     if version == metadata["version"]:
         if (raw_hash, safe_hash, raw_commit) != (
             metadata["sha256"], metadata["bindings_archive_sha256"], metadata["commit"]
         ):
             raise ValueError("the checked-in pin disagrees with crates.io; inspect before regenerating")
     files = copied_bindings(safe, raw)
+    # The bindings import the published types crate rather than a copy; keep its pin in step.
+    files["Cargo.toml"] = re.sub(
+        r'(?m)^transcribe-cpp-types = "=[0-9.]+"$', f'transcribe-cpp-types = "={version}"',
+        (crate / "Cargo.toml").read_text(encoding="utf-8"),
+    ).encode()
     validate_patches(crate, metadata, raw)
     metadata.update(version=version, commit=raw_commit, archive=f"transcribe-cpp-sys-{version}.crate",
                     url=raw_url, sha256=raw_hash, bindings_archive_sha256=safe_hash)

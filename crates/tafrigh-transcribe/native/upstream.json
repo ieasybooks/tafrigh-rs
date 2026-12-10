@@ -1,11 +1,11 @@
 {
   "repository": "https://github.com/handy-computer/transcribe.cpp",
-  "version": "0.4.1",
-  "commit": "4d7c1ccefd39e5a9ea36cca5f8fefc6dcc14b99b",
-  "archive": "transcribe-cpp-sys-0.4.1.crate",
-  "url": "https://static.crates.io/crates/transcribe-cpp-sys/transcribe-cpp-sys-0.4.1.crate",
-  "sha256": "23a837974fdb873998a59a21ad2bf5a4b7bbf721c20d03d2a3ab8c221726a444",
-  "bindings_archive_sha256": "8bab65d30f5a4c3ea0ab6f38236823389f3914b0605bbc0073a4ec88018c0714",
+  "version": "0.6.0",
+  "commit": "fcdf11ce393741db1bf7a84c9d3b6d74c6684866",
+  "archive": "transcribe-cpp-sys-0.6.0.crate",
+  "url": "https://static.crates.io/crates/transcribe-cpp-sys/transcribe-cpp-sys-0.6.0.crate",
+  "sha256": "7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e",
+  "bindings_archive_sha256": "ed958c9cb5e615db6d234747d45c02d20dafd7f61a67a89fde9c4cba4523ebba",
   "bindings_adaptations": [
     "Combine the safe and raw binding crates, using crate::sys imports.",
     "Read the native ABI version from this metadata through a build-script environment value, independently of the tafrigh package version.",
@@ -32,6 +32,10 @@
     {
       "path": "src/conformer/conformer.cpp",
       "patch": "patches/src_conformer_conformer.cpp.patch"
+    },
+    {
+      "path": "src/arch/cohere_v2/model.cpp",
+      "patch": "patches/src_arch_cohere_v2_model.cpp.patch"
     }
   ]
 }

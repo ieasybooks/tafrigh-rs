@@ -1,25 +1,28 @@
 //! Routing the native log sink into the [`log`] crate facade.
 //!
-//! The first call to [`init_logging`] or [`disable_logging`] configures the
-//! process-wide native and ggml sink; later calls do nothing. Callers may call
-//! either function before every model load. The shared initialization completes
-//! before any caller proceeds, so model loading never replaces a running sink.
-//! With logging enabled, diagnostics go through `log` and the application's
-//! `env_logger`/`tracing-log`/etc. installation.
+//! Call [`init_logging`] once at process startup (before loading any model) to
+//! send every library and ggml diagnostic through `log` (and thus to whatever
+//! `env_logger`/`tracing-log`/etc. the application installed). This matches the
+//! C contract: `transcribe_log_set` is a once-at-startup global.
 
 use std::ffi::CStr;
-use std::sync::Once;
 
 use crate::sys;
 
-static LOGGING: Once = Once::new();
-
 /// The C log callback: map the level and forward the message to `log`.
+///
+/// A panic must not unwind into C (that aborts the process), and the installed
+/// logger can panic, e.g. fern when stdout and stderr are both closed pipes. A
+/// failed log line is dropped instead.
 extern "C" fn log_trampoline(
     level: sys::transcribe_log_level,
     msg: *const std::os::raw::c_char,
     _userdata: *mut std::os::raw::c_void,
 ) {
+    let _ = std::panic::catch_unwind(|| forward_log(level, msg));
+}
+
+fn forward_log(level: sys::transcribe_log_level, msg: *const std::os::raw::c_char) {
     if msg.is_null() {
         return;
     }
@@ -39,25 +42,15 @@ extern "C" fn log_trampoline(
     log::log!(target: "transcribe_cpp", level, "{text}");
 }
 
-/// Route native and ggml diagnostics into the [`log`] crate.
-///
-/// The first call to this function or [`disable_logging`] wins; later calls do
-/// nothing. Callers may call this before every model load.
+/// Route native + ggml diagnostics into the [`log`] crate. Call once at
+/// startup, before loading models.
 pub fn init_logging() {
-    LOGGING.call_once(|| {
-        // SAFETY: the shared Once installs the sink before model loading starts.
-        unsafe { sys::transcribe_log_set(Some(log_trampoline), std::ptr::null_mut()) };
-    });
+    // SAFETY: install-once-at-startup is the supported usage model.
+    unsafe { sys::transcribe_log_set(Some(log_trampoline), std::ptr::null_mut()) };
 }
 
 /// Silence the native library entirely (drops both library and ggml messages,
-/// including the stderr default).
-///
-/// The first call to this function or [`init_logging`] wins; later calls do
-/// nothing. Callers may call this before every model load.
+/// including the stderr default). Call once at startup.
 pub fn disable_logging() {
-    LOGGING.call_once(|| {
-        // SAFETY: the shared Once installs the sink before model loading starts.
-        unsafe { sys::transcribe_log_set(None, std::ptr::null_mut()) };
-    });
+    unsafe { sys::transcribe_log_set(None, std::ptr::null_mut()) };
 }
