@@ -140,7 +140,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 ### Local models
 - **`--model <VARIANT|FILE>`** — Model variant or local .gguf decoder file. Cohere: bf16, f16, q8_0 (default), q6_k, q5_k_m or q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16, flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj. TinyASR: recognition model ID (default ar).
 - **`--audar-mmproj <FILE>`** — BF16 Audar audio encoder .gguf file, required only with a local --model decoder. Named variants download their matching encoder automatically.
-- **`--device <DEVICE>`** — Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu, gpu (fail without one), or gpu:N for the Nth GPU, counting from 0.
+- **`--device <DEVICE>`** — Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu, gpu (fail without one), or gpu:N for the Nth GPU, counting from 0. TinyASR GPU support depends on the standalone tinyasr-cli build.
 
   **Default:** `auto`
 - **`--cohere-batch-size <N>`** — Maximum chunks in a Cohere GPU batch (1–64; default 8). CPU processes one at a time.

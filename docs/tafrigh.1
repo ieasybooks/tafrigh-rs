@@ -193,7 +193,7 @@ Model variant or local .gguf decoder file. Cohere: bf16, f16, q8_0 (default), q6
 BF16 Audar audio encoder .gguf file, required only with a local \-\-model decoder. Named variants download their matching encoder automatically.
 .TP
 \fB\-\-device\fR \fI<DEVICE>\fR
-Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu, gpu (fail without one), or gpu:N for the Nth GPU, counting from 0.
+Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu, gpu (fail without one), or gpu:N for the Nth GPU, counting from 0. TinyASR GPU support depends on the standalone tinyasr\-cli build.
 .RS
 \fIDefault: \fRauto
 .RE

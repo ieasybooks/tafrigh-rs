@@ -158,7 +158,7 @@ pub enum Transcriber {
     Cohere,
     /// Recognize Arabic on this machine with Audar-ASR V1; requires ffmpeg and the audar feature.
     Audar,
-    /// Recognize Arabic on the CPU with the separately installed tinyasr-cli executable.
+    /// Recognize Arabic locally with the separately installed tinyasr-cli executable.
     Tinyasr,
     /// Retrieve existing YouTube captions; missing captions fail the item.
     Youtube,
@@ -421,6 +421,7 @@ pub struct Models {
 
     /// Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu,
     /// gpu (fail without one), or gpu:N for the Nth GPU, counting from 0.
+    /// TinyASR GPU support depends on the standalone tinyasr-cli build.
     #[usage(long, value_name = "DEVICE", default = "auto")]
     pub device: String,
 

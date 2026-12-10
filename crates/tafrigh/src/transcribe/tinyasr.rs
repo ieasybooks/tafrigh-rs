@@ -17,6 +17,8 @@ pub struct TinyAsrOptions {
     pub language: Option<String>,
     /// Inference thread count. Zero selects the default of two.
     pub threads: usize,
+    /// Inference device. Accepts auto, cpu, gpu, or gpu:N.
+    pub device: String,
     /// Directory containing the downloaded models. None uses `./tinyasr-models`.
     pub model_dir: Option<PathBuf>,
 }
@@ -29,12 +31,13 @@ impl Default for TinyAsrOptions {
             model: "ar".into(),
             language: None,
             threads: 2,
+            device: "auto".into(),
             model_dir: None,
         }
     }
 }
 
-/// A local CPU transcriber that invokes the independent `TinyASR` CLI.
+/// A local transcriber that invokes the independent `TinyASR` CLI.
 pub struct TinyAsr(TinyAsrOptions);
 
 impl TinyAsr {
@@ -99,6 +102,12 @@ impl Transcriber for TinyAsr {
             "json",
         ]);
         command.arg("--ffmpeg").arg(&options.ffmpeg);
+        if matches!(options.device.as_str(), "auto" | "cpu") {
+            // CPU-only versions of the standalone CLI predate the device flag.
+            command.env("TINYASR_DEVICE", &options.device);
+        } else {
+            command.args(["--device", &options.device]);
+        }
         if let Some(language) = &options.language {
             command.args(["--language", language]);
         }
@@ -121,6 +130,9 @@ impl Transcriber for TinyAsr {
                 output.status,
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
+        }
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            tracing::info!("{line}");
         }
         let transcript: Transcript = serde_json::from_slice(&output.stdout)
             .map_err(|err| Error::parse("invalid tinyasr-cli JSON", err))?;

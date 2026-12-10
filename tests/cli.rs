@@ -1349,6 +1349,14 @@ fn tinyasr_keeps_joined_words_and_continues_after_a_failed_item() {
         &script,
         r#"#!/bin/sh
 [ "$1" = --version ] && exit 0
+if [ "$#" -eq 17 ]; then
+    [ "${10}" = --device ] && [ "${11}" = gpu:1 ] || exit 12
+    shift 2
+    [ "${13}" = 'model folder' ] && [ "${14}" = -- ] && [ "$TINYASR_DEVICE" = '' ] || exit 13
+    printf '%s\n' '{"schema_version":1,"segments":[{"text":"سلام!","start":0.4,"end":0.9}]}'
+    exit 0
+fi
+[ "$TINYASR_DEVICE" = auto ] || exit 14
 [ "$#" -eq 15 ] && [ "$1" = transcribe ] && [ "$2" = --model ] &&
 [ "$3" = ar ] && [ "$4" = --threads ] && [ "$5" = 2 ] && [ "$6" = --format ] &&
 [ "$7" = json ] && [ "$8" = --ffmpeg ] && [ "$9" = 'test ffmpeg' ] &&
@@ -1402,4 +1410,28 @@ esac
     let word_srt = std::fs::read_to_string(dir.path().join("good audio.words.srt")).unwrap();
     assert_eq!(word_srt, srt);
     assert!(word_srt.contains("00:00:00,400 --> 00:00:00,900\nسلام!"));
+
+    let gpu_input = dir.path().join("gpu audio.wav");
+    std::fs::File::create(&gpu_input).unwrap();
+    let output = command()
+        .env("PATH", dir.path())
+        .env_remove("TINYASR_DEVICE")
+        .arg(&gpu_input)
+        .args([
+            "--transcriber",
+            "tinyasr",
+            "--device",
+            "gpu:1",
+            "--model-dir",
+            "model folder",
+            "-f",
+            "txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        std::fs::read_to_string(gpu_input.with_extension("txt")).unwrap(),
+        "سلام!\n"
+    );
 }

@@ -297,10 +297,15 @@ impl Run {
                 ));
             }
             Transcriber::Tinyasr => {
-                if !matches!(args.models.device.as_str(), "auto" | "cpu") {
-                    return Err(
-                        ValidationError::field("--device").reason("TinyASR runs on the CPU")
-                    );
+                let device = &args.models.device;
+                if !matches!(device.as_str(), "auto" | "cpu" | "gpu")
+                    && device
+                        .strip_prefix("gpu:")
+                        .is_none_or(|index| index.parse::<usize>().is_err())
+                {
+                    return Err(ValidationError::field("--device")
+                        .value(device)
+                        .reason("expected auto, cpu, gpu or gpu:N"));
                 }
                 let threads = args
                     .models
@@ -315,6 +320,7 @@ impl Run {
                     model: args.models.model.clone().unwrap_or_else(|| "ar".into()),
                     language: args.language.clone(),
                     threads,
+                    device: device.clone(),
                     model_dir: args.models.model_dir.clone(),
                     ffmpeg: args.tools.ffmpeg.clone(),
                     ..TinyAsrOptions::default()

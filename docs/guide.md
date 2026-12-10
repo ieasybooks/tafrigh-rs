@@ -41,6 +41,8 @@ tafrigh lectures/ --transcriber tinyasr --model ar -r -o transcripts -f srt,txt
 
 Tafrigh starts one CLI process per recording and reads its documented JSON output. It finds `tinyasr-cli` on `PATH`. The default Arabic model uses `ar` unless you pass `--language`. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
 
+Build the standalone CLI with `--features gpu` for Metal on macOS or Vulkan on Linux and Windows. Tafrigh uses the shared `--device auto` by default. Pass `--device cpu` to force CPU, `--device gpu` to require a GPU, or `--device gpu:N` to select a zero-based adapter index. TinyASR offloads large recognition matrix operations, so some work still uses the CPU. The accelerator is selected by the standalone executable on `PATH`.
+
 The adapter is part of MIT-licensed Tafrigh. The independent CLI, [TinyASR engine, and model weights](https://github.com/dkaraush/tinyasr#license) are distributed separately under GPL-3.0-or-later. Tafrigh communicates with the CLI through ordinary command-line arguments, local media files, and JSON. Tafrigh does not link or ship the TinyASR engine or weights.
 
 Library callers can construct `tafrigh::TinyAsr` with `tafrigh::TinyAsrOptions` and pass it to `Tafrigh::builder`. The library adapter checks for the CLI at setup and expects schema version 1, as documented by the standalone CLI. It accepts one JSON transcript per media input.
