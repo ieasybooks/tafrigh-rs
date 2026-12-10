@@ -12,7 +12,7 @@ pub use padding::{Padding, PaddingFill};
 pub const SAMPLE_RATE: u32 = 16_000;
 
 /// A sample on the [-1, 1) scale speech models take.
-pub fn sample_to_f32(sample: i16) -> f32 {
+pub(crate) fn sample_to_f32(sample: i16) -> f32 {
     f32::from(sample) / 32768.0
 }
 

@@ -10,7 +10,7 @@ use transcribe_cpp::{
     Backend, DeviceType, Model, ModelOptions, RunOptions, Session, SessionOptions,
 };
 
-use crate::{CohereConfig, CohereError, Device, DownloadProgress, MAX_THREADS};
+use crate::{CohereConfig, CohereError, DownloadProgress, MAX_THREADS};
 
 /// One sample at 16 kHz, in nanoseconds.
 const SAMPLE_NANOS: u64 = 1_000_000_000 / SAMPLE_RATE as u64;
@@ -159,25 +159,10 @@ fn load_session(config: &CohereConfig, path: &Path) -> Result<(Session, usize), 
         .get_or_init(|| transcribe_cpp::init_backends_default().map_err(|error| error.to_string()))
         .as_ref()
         .map_err(|error| CohereError::Config(error.clone()))?;
-    let gpu = match config.device {
-        Device::Cpu => None,
-        Device::Auto | Device::Gpu | Device::GpuIndex(_) => {
-            let index = match config.device {
-                Device::GpuIndex(index) => index,
-                _ => 0,
-            };
-            let selected = transcribe_cpp::devices()
-                .into_iter()
-                .filter(is_gpu)
-                .nth(index);
-            if selected.is_none() && config.device != Device::Auto {
-                return Err(CohereError::Config(format!(
-                    "GPU {index} is unavailable; use a GPU-enabled build and a working driver, or select cpu"
-                )));
-            }
-            selected
-        }
-    };
+    let gpu = config
+        .device
+        .pick(transcribe_cpp::devices().into_iter().filter(is_gpu))
+        .map_err(|error| CohereError::Config(error.to_string()))?;
     if let Some(gpu) = gpu {
         match open_session(
             config,
@@ -189,7 +174,7 @@ fn load_session(config: &CohereConfig, path: &Path) -> Result<(Session, usize), 
             },
         ) {
             Ok(session) => return Ok(session),
-            Err(error) if config.device == Device::Auto => {
+            Err(error) if config.device.falls_back() => {
                 tracing::warn!(%error, "Cohere GPU loading failed; retrying on CPU");
             }
             Err(error) => return Err(error),

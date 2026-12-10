@@ -1,2 +1,2 @@
 # Product names that clippy would otherwise want in backticks in documentation.
-doc-valid-idents = ["TinyASR", ".."]
+doc-valid-idents = ["TinyASR", "YouTube", ".."]

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tafrigh::source::Input;
-use tafrigh::{Event, Tafrigh};
+use tafrigh::{ChunkRecognizer, ChunkedTranscriber, Event, Tafrigh};
 #[cfg(feature = "audar")]
 use tafrigh_audar::AudarRecognizer;
 #[cfg(feature = "cohere")]
@@ -22,13 +22,7 @@ use tafrigh_tinyasr::TinyAsrRecognizer;
 use tafrigh_wit::{WitError, WitRecognizer};
 use tracing_subscriber::EnvFilter;
 
-#[cfg(feature = "audar")]
-use crate::setup::AudarRun;
-#[cfg(feature = "cohere")]
-use crate::setup::CohereRun;
-#[cfg(feature = "tinyasr")]
-use crate::setup::TinyasrRun;
-use crate::setup::{Backend, Plan, Run};
+use crate::setup::{AudioRun, Backend, Plan, Recognizer, Run};
 use crate::ui::Ui;
 
 // Exit codes, also declared in `cli` for the Usage spec and reference docs: 0 success, 1 error,
@@ -86,75 +80,17 @@ fn transcribe(run: Run) -> ExitCode {
 }
 
 async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
-    // Before anything touches the network, so a missing program fails fast.
     let ytdlp = run.inputs.iter().any(Input::is_url).then_some(&run.ytdlp);
     let builder = match run.backend {
-        Backend::Wit(wit) => {
-            let audio = wit.audio.ready(ytdlp).await?;
-            let tokens = wit.wit.tokens.len();
-            let recognizer = WitRecognizer::new(wit.wit)
-                .await
-                .map_err(|err| match err {
-                    WitError::Encode(_) => {
-                        anyhow::anyhow!("{err} (pass --wit-audio wav to send WAV instead)")
-                    }
-                    err => err.into(),
-                })
-                .context("setting up Wit.ai")?;
-            tracing::info!(
-                "Wit.ai: {tokens} token(s), language {}",
-                recognizer.language()
-            );
-            audio.pipeline(recognizer)?
-        }
-        #[cfg(feature = "cohere")]
-        Backend::Cohere(run) => {
-            let CohereRun { audio, cohere } = *run;
-            let audio = audio.ready(ytdlp).await?;
-            let model = cohere.model.clone();
-            let recognizer = load(ui, format!("Cohere Transcribe {model}"), async |progress| {
-                CohereRecognizer::load_with_progress(cohere, progress).await
-            })
-            .await?;
-            tracing::info!(
-                "Cohere Transcribe {model} on {} ({}), max batch {}, native inference threads {}",
-                recognizer.backend(),
-                recognizer.device_name(),
-                recognizer.batch_size(),
-                recognizer.threads()
-            );
-            audio.pipeline(recognizer)?
-        }
-        #[cfg(feature = "audar")]
-        Backend::Audar(run) => {
-            let AudarRun { audio, audar } = *run;
-            let audio = audio.ready(ytdlp).await?;
-            let model = audar.model.clone();
-            let recognizer = load(ui, format!("Audar-ASR V1 {model}"), async |progress| {
-                AudarRecognizer::load_with_progress(audar, progress).await
-            })
-            .await?;
-            tracing::info!(
-                "Audar-ASR V1 {model} on {} ({}), native inference threads {}",
-                recognizer.backend(),
-                recognizer.device_name(),
-                recognizer.threads()
-            );
-            audio.pipeline(recognizer)?
-        }
-        #[cfg(feature = "tinyasr")]
-        Backend::Tinyasr(run) => {
-            let TinyasrRun { audio, tinyasr } = *run;
-            let audio = audio.ready(ytdlp).await?;
-            let recognizer = load(ui, "TinyASR Arabic".into(), async |progress| {
-                TinyAsrRecognizer::load_with_progress(tinyasr, progress).await
-            })
-            .await?;
-            tracing::info!(
-                "TinyASR Arabic on the CPU, {} chunks at once",
-                recognizer.threads()
-            );
-            audio.pipeline(recognizer)?
+        Backend::Audio(audio_run) => {
+            let AudioRun { audio, recognizer } = *audio_run;
+            // Before any model download, so a missing program fails fast.
+            setup::check_tools(Some(&audio.decoder), ytdlp).await?;
+            let segmenter = audio.segmenter.build()?;
+            let recognizer = load(recognizer, ui).await?;
+            let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
+                .with_decoder(audio.decoder);
+            Tafrigh::builder(transcriber)
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;
@@ -182,16 +118,86 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
     })
 }
 
+/// Sets up the recognizer, downloading a local model first if needed, and logs what it uses.
+#[cfg_attr(
+    not(any(feature = "cohere", feature = "audar", feature = "tinyasr")),
+    expect(unused_variables, reason = "only local models show download progress")
+)]
+async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRecognizer>> {
+    Ok(match recognizer {
+        Recognizer::Wit(config) => {
+            let tokens = config.tokens.len();
+            let recognizer = WitRecognizer::new(config)
+                .await
+                .map_err(|err| match err {
+                    WitError::Encode(_) => {
+                        anyhow::anyhow!("{err} (pass --wit-audio wav to send WAV instead)")
+                    }
+                    err => err.into(),
+                })
+                .context("setting up Wit.ai")?;
+            tracing::info!(
+                "Wit.ai: {tokens} token(s), language {}",
+                recognizer.language()
+            );
+            Arc::new(recognizer)
+        }
+        #[cfg(feature = "cohere")]
+        Recognizer::Cohere(config) => {
+            let model = config.model.clone();
+            let recognizer = download(ui, format!("Cohere Transcribe {model}"), async |progress| {
+                CohereRecognizer::load_with_progress(config, progress).await
+            })
+            .await?;
+            tracing::info!(
+                "Cohere Transcribe {model} on {} ({}), max batch {}, native inference threads {}",
+                recognizer.backend(),
+                recognizer.device_name(),
+                recognizer.batch_size(),
+                recognizer.threads()
+            );
+            Arc::new(recognizer)
+        }
+        #[cfg(feature = "audar")]
+        Recognizer::Audar(config) => {
+            let model = config.model.clone();
+            let recognizer = download(ui, format!("Audar-ASR V1 {model}"), async |progress| {
+                AudarRecognizer::load_with_progress(config, progress).await
+            })
+            .await?;
+            tracing::info!(
+                "Audar-ASR V1 {model} on {} ({}), native inference threads {}",
+                recognizer.backend(),
+                recognizer.device_name(),
+                recognizer.threads()
+            );
+            Arc::new(recognizer)
+        }
+        #[cfg(feature = "tinyasr")]
+        Recognizer::Tinyasr(config) => {
+            let recognizer = download(ui, "TinyASR Arabic".into(), async |progress| {
+                TinyAsrRecognizer::load_with_progress(config, progress).await
+            })
+            .await?;
+            tracing::info!(
+                "TinyASR Arabic on the CPU, {} chunks at once",
+                recognizer.threads()
+            );
+            Arc::new(recognizer)
+        }
+    })
+}
+
 /// Loads a local model as `what`, downloading it first if needed, with a progress bar.
 #[cfg(any(feature = "cohere", feature = "audar", feature = "tinyasr"))]
-async fn load<R, E: Into<anyhow::Error>>(
+async fn download<R, E: Into<anyhow::Error>>(
     ui: &Ui,
     what: String,
     load: impl AsyncFnOnce(&(dyn Fn(tafrigh::models::DownloadProgress) + Send + Sync)) -> Result<R, E>,
 ) -> anyhow::Result<R> {
-    let download = ui.download(what.clone());
-    let loaded = load(&|progress| download.update(progress.downloaded, progress.total)).await;
-    download.finish();
+    let bar = ui.download(what.clone());
+    let loaded = load(&|progress| bar.update(progress.downloaded, progress.total)).await;
+    bar.finish();
     loaded
         .map_err(Into::into)
         .with_context(|| format!("setting up {what}"))

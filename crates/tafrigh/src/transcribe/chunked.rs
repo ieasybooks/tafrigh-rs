@@ -45,8 +45,8 @@ pub struct ChunkOptions {
     /// [`ChunkRecognizer::max_in_flight`].
     pub max_in_flight: Option<usize>,
     /// Resend speech the recognizer skipped: when a chunk's words leave at least this much
-    /// detected speech uncovered, that stretch goes out again as its own request. Wit sometimes
-    /// stops transcribing partway through a chunk; tafrigh's CLI resends 1 s gaps for it. Needs
+    /// detected speech uncovered, that stretch goes out again as its own request, for
+    /// recognizers such as Wit that sometimes stop transcribing partway through a chunk. Needs
     /// word timings, so it is rejected when [`ChunkRecognizer::word_timings`] is false. `None`,
     /// the default, sends each chunk once.
     pub resend_gaps: Option<Duration>,

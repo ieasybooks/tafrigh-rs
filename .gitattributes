@@ -3,8 +3,8 @@ crates/tafrigh-transcribe/src/** linguist-vendored
 crates/tafrigh-transcribe/native/build.rs linguist-vendored
 crates/tafrigh-transcribe/native/*.crate binary linguist-vendored
 crates/tafrigh-llama/native/*.crate binary linguist-vendored
-crates/tafrigh-tinyasr-runtime/src/** linguist-vendored
-crates/tafrigh-tinyasr-runtime/LICENSE linguist-vendored
+crates/tafrigh-tinyasr-runtime/src/** -text linguist-vendored
+crates/tafrigh-tinyasr-runtime/LICENSE -text linguist-vendored
 # A unified diff represents an empty context line with a single space.
 crates/tafrigh-transcribe/native/patches/*.patch -whitespace text eol=lf
 crates/tafrigh-llama/native/patches/*.patch -whitespace text eol=lf

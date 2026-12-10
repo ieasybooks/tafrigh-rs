@@ -1,6 +1,6 @@
 # tafrigh-llama
 
-Bundled llama.cpp and its multimodal library (mtmd), using the ggml runtime built by `tafrigh-transcribe`. The Rust library is named `llama_cpp_2` and exposes the upstream `llama-cpp-2` 0.1.160 API with mtmd encoder `flash_attn_type` and `warmup` parameters. This is a downstream package for tafrigh's upcoming Audar backend; it does not add a recognizer or CLI option.
+Bundled llama.cpp and its multimodal library (mtmd), using the ggml runtime built by `tafrigh-transcribe`. The Rust library is named `llama_cpp_2` and exposes the upstream `llama-cpp-2` 0.1.160 API with mtmd encoder `flash_attn_type` and `warmup` parameters. This is a downstream package for tafrigh's Audar backend (`tafrigh-audar`); it does not add a recognizer or CLI option.
 
 A normal Cargo build verifies the two unchanged crates.io archives, extracts them into `OUT_DIR`, applies the binding patches, native logger patch and path adaptations, generates raw bindings, and builds only llama and mtmd. The direct `tafrigh-transcribe` dependency supplies `DEP_TRANSCRIBE_LIB_DIR` and `DEP_TRANSCRIBE_INCLUDE_DIR`; CMake uses its installed ggml package and headers automatically. There is no separate prefix setup, network download in the build script, registry-cache modification, or second ggml build. Both runtimes link the same ggml and backend libraries. CUDA's toolkit link dependencies belong to `tafrigh-transcribe`, so this crate does not add static cuBLAS.
 
@@ -10,7 +10,7 @@ Use the package's actual name in Cargo dependencies; Rust code imports `llama_cp
 
 ```toml
 [dependencies]
-tafrigh-llama = "0.4.0"
+tafrigh-llama = "0.5"
 ```
 
 Default features are `mtmd` (the safe multimodal API) and `metal` (forwarded to `tafrigh-transcribe`, effective on Apple targets). `cuda` forwards to `tafrigh-transcribe/cuda`. `--no-default-features` disables Metal and the safe mtmd module; both native libraries are still built. `sampler` retains the upstream sampler feature. Upstream `common`, llguidance, dynamic linking and separate ggml/backend features are not exposed. Do not combine this crate with `llama-cpp-sys-2`; both declare `links = "llama"`.
@@ -27,7 +27,7 @@ cargo test -p tafrigh-llama --locked --test real_model -- --nocapture
 
 Add `--features cuda` to test the shared CUDA backend. The test uses three CPU threads, a 2,048-position context, greedy decoding, the Audar Arabic prefill, and a 128-token bound for the short fixture. Models are never downloaded by tests. Their licenses are separate from this source package; no weights are included.
 
-`native/upstream.json` records archive URLs, versions, registry checksums, source commits, license sources, patches and binding adaptations. Run `mise exec -- sh scripts/update-llama.sh 0.1.160 --check` from the repository root to reproduce the bundle without changing it; omit `--check` to refresh or supply a new matching release version. The updater checks both registry identities, checksums and the patch before replacing managed files. On an upstream update, review the dependency versions, ggml ABI compatibility with the pinned transcribe runtime, and licenses, then rerun CPU/CUDA model checks and package verification. An incompatible patch stops the updater before it changes files.
+`native/upstream.json` records archive URLs, versions, registry checksums, source commits, license sources, patches and binding adaptations. Run `sh scripts/update-llama.sh 0.1.160 --check` from the repository root to reproduce the bundle without changing it; omit `--check` to refresh or supply a new matching release version. The updater checks both registry identities, checksums and the patch before replacing managed files. On an upstream update, review the dependency versions, ggml ABI compatibility with the pinned transcribe runtime, and licenses, then rerun CPU/CUDA model checks and package verification. An incompatible patch stops the updater before it changes files.
 
 The package includes all native source, binding source, patches, licenses and test fixtures. `cargo package -p tafrigh-llama --locked --offline` can verify it after Cargo dependencies are cached and the matching `tafrigh-transcribe` version is available from the registry (or a local package-verification source). Native compilation itself is offline. Publish `tafrigh-transcribe` first, then this crate. Its first publication needs the token/bootstrap step in the repository's release guide before trusted publishing can be configured. This crate follows tafrigh's release version independently of the bundled upstream version.
 

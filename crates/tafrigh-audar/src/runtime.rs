@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::error::native;
 use crate::recognizer::Request;
 use crate::text::GeneratedText;
-use crate::{AudarConfig, AudarError, Device, ModelFiles};
+use crate::{AudarConfig, AudarError, ModelFiles};
 
 const CONTEXT: u32 = 2048;
 const MAX_TOKENS: usize = 440;
@@ -64,41 +64,31 @@ pub(crate) fn worker(
             .as_ref()
             .map_err(native("backend"))?;
         let devices = llama_cpp_2::list_llama_ggml_backend_devices();
-        let index = match config.device {
-            Device::GpuIndex(index) => index,
-            _ => 0,
-        };
-        let gpu = devices
-            .iter()
-            .filter(|device| {
+        let gpu = config
+            .device
+            .pick(devices.iter().filter(|device| {
                 matches!(
                     device.device_type,
                     LlamaBackendDeviceType::Gpu | LlamaBackendDeviceType::IntegratedGpu
                 )
-            })
-            .nth(index);
-        if config.device != Device::Cpu {
-            if let Some(gpu) = gpu {
-                let result = serve(
-                    backend,
-                    files,
-                    threads,
-                    Some(gpu),
-                    &mut jobs,
-                    &mut ready,
-                    runtime,
-                );
-                match result {
-                    Ok(()) => return Ok(()),
-                    Err(error) if config.device == Device::Auto => {
-                        tracing::warn!(%error, "Audar GPU loading failed; retrying on CPU");
-                    }
-                    Err(error) => return Err(error),
+            }))
+            .map_err(|error| AudarError::Config(error.to_string()))?;
+        if let Some(gpu) = gpu {
+            let result = serve(
+                backend,
+                files,
+                threads,
+                Some(gpu),
+                &mut jobs,
+                &mut ready,
+                runtime,
+            );
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) if config.device.falls_back() => {
+                    tracing::warn!(%error, "Audar GPU loading failed; retrying on CPU");
                 }
-            } else if config.device != Device::Auto {
-                return Err(AudarError::Config(format!(
-                    "GPU {index} is unavailable; use a GPU-enabled build and a working driver, or select cpu"
-                )));
+                Err(error) => return Err(error),
             }
         }
         serve(

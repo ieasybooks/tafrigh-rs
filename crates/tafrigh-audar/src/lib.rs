@@ -2,8 +2,8 @@
 //! `tafrigh-llama` runtime. Both the decoder and its BF16 audio encoder are required.
 //!
 //! [`AudarRecognizer`] implements [`tafrigh::ChunkRecognizer`] without word timings. Use
-//! merged chunks of up to 29 seconds with 0.5 seconds of padding on each side, and disable
-//! gap resends. The encoder accepts at most [`MAX_AUDIO_DURATION`] including padding.
+//! merged chunks of up to 29 seconds with 0.5 seconds of padding on each side. The encoder
+//! accepts at most [`MAX_AUDIO_DURATION`] including padding.
 //!
 //! Clones share a bounded queue. A CPU worker prepares the next request's audio features
 //! while one decoder sequence runs. Decoding uses the evaluated Arabic assistant prefill,

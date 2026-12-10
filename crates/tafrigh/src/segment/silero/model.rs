@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tract_onnx::prelude::*;
 
 use super::{CONTEXT_SAMPLES, WINDOW_SAMPLES};
+use crate::segment::vad::Probabilities;
 use crate::{Error, Result};
 
 /// The bundled model (MIT, Silero Team; export from SYSTRAN/faster-whisper).
@@ -80,9 +81,9 @@ pub(super) struct ProbabilityStream {
     batch_frames: usize,
 }
 
-impl ProbabilityStream {
+impl Probabilities for ProbabilityStream {
     /// Feeds samples; probabilities of completed batches are appended to `out`.
-    pub fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
+    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend_from_slice(samples);
         let whole = pending.len() - pending.len() % WINDOW_SAMPLES;
@@ -98,7 +99,7 @@ impl ProbabilityStream {
     }
 
     /// Flushes buffered audio, zero-padding the final partial frame.
-    pub fn finish(&mut self, out: &mut Vec<f32>) -> Result<()> {
+    fn finish(&mut self, out: &mut Vec<f32>) -> Result<()> {
         if !self.pending.is_empty() {
             let mut frame = [0.0; WINDOW_SAMPLES];
             frame[..self.pending.len()].copy_from_slice(&self.pending);
@@ -110,7 +111,9 @@ impl ProbabilityStream {
         }
         Ok(())
     }
+}
 
+impl ProbabilityStream {
     fn add_frame(&mut self, frame: &[f32]) {
         debug_assert_eq!(frame.len(), WINDOW_SAMPLES);
         self.batch.extend_from_slice(&self.context);
@@ -137,12 +140,7 @@ impl ProbabilityStream {
         let probs = outputs[0]
             .to_plain_array_view::<f32>()
             .map_err(|err| Error::Vad(err.into()))?;
-        for &p in probs.iter().take(valid) {
-            if !(0.0..=1.0).contains(&p) {
-                return Err(Error::Vad(format!("invalid speech probability {p}").into()));
-            }
-            out.push(p);
-        }
+        out.extend(probs.iter().take(valid));
         if keep_state {
             self.h = outputs[1].clone().into_tensor();
             self.c = outputs[2].clone().into_tensor();

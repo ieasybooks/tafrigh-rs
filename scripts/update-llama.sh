@@ -1,3 +1,6 @@
 #!/bin/sh
 set -eu
-exec python3 "$(dirname "$0")/update-llama.py" "$@"
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+exec mise exec -- uv run --no-project --python 3.12 scripts/update-llama.py "$@"

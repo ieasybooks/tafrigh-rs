@@ -196,8 +196,8 @@ pub struct ModelFiles {
 }
 
 impl ModelSource {
-    /// Resolve both files. The progress callback reports each downloaded file separately;
-    /// cached files of the expected size are reused without hashing, as with Cohere.
+    /// Resolve both files, downloading pinned ones as [`tafrigh::models::download`] does. The
+    /// progress callback reports each downloaded file separately.
     pub async fn resolve(
         &self,
         model_dir: Option<&Path>,

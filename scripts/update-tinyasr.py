@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Refresh the TinyASR source copied into crates/tafrigh-tinyasr-runtime.
 
-usage: mise exec -- uv run --no-project --python 3.12 scripts/update-tinyasr.py COMMIT [--check]
+usage: sh scripts/update-tinyasr.sh COMMIT [--check]
 
 Copies src/*.rs and LICENSE from the given upstream commit byte for byte, records their
 SHA-256 in upstream.json, and pins the same commit's model files in
@@ -16,20 +16,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from urllib.request import Request, urlopen
+
+from fetch import download
 
 REPOSITORY = "dkaraush/tinyasr"
 ROOT = Path(__file__).resolve().parents[1]
 CRATE = ROOT / "crates/tafrigh-tinyasr-runtime"
 MODEL_PINS = ROOT / "crates/tafrigh-tinyasr/src/model.rs"
 MODELS = ["ar.tzf.gz", "silero_vad.onnx.gz"]
-
-
-def download(url):
-    request = Request(url, headers={"User-Agent": "tafrigh-tinyasr-update"})
-    # urlopen uses normal HTTPS certificate and hostname verification.
-    with urlopen(request, timeout=120) as response:
-        return response.read()
 
 
 def upstream_files(commit):

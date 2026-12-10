@@ -33,6 +33,7 @@ pub fn source(native: &Path, destination: &Path) -> Result<PathBuf> {
     }
     let mut fingerprint = Sha256::new();
     fingerprint.update(&metadata_bytes);
+    fingerprint.update(include_bytes!("prepare.rs"));
     fingerprint.update(actual.as_bytes());
     let mut patches = Vec::new();
     for entry in metadata["patches"].as_array().ok_or("missing patch list")? {

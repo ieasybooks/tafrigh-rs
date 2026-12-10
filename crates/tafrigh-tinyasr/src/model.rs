@@ -31,8 +31,7 @@ pub(crate) struct ModelBytes {
     pub vad: Vec<u8>,
 }
 
-/// Downloads both files if needed and returns them uncompressed. An existing file of the
-/// expected size is reused without hashing; only downloads are SHA-256 verified.
+/// Downloads both files as [`tafrigh::models::download`] does and returns them uncompressed.
 pub(crate) async fn fetch(
     model_dir: Option<&Path>,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),

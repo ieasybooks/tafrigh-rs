@@ -37,6 +37,32 @@ impl fmt::Display for Device {
     }
 }
 
+impl Device {
+    /// The GPU this setting runs on, from the build's `gpus` in their native order, or `None`
+    /// for the CPU, including when `Auto` finds no GPU. Fails when a required GPU is missing.
+    pub fn pick<T>(self, gpus: impl IntoIterator<Item = T>) -> Result<Option<T>, MissingGpu> {
+        let index = match self {
+            Self::Cpu => return Ok(None),
+            Self::Auto | Self::Gpu => 0,
+            Self::GpuIndex(index) => index,
+        };
+        match gpus.into_iter().nth(index) {
+            None if self != Self::Auto => Err(MissingGpu(index)),
+            gpu => Ok(gpu),
+        }
+    }
+
+    /// Whether a GPU that fails to load the model falls back to the CPU.
+    pub fn falls_back(self) -> bool {
+        self == Self::Auto
+    }
+}
+
+/// A required GPU, counting from 0, that this build or machine doesn't have.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("GPU {0} is unavailable; use a GPU-enabled build and a working driver, or select cpu")]
+pub struct MissingGpu(pub usize);
+
 /// A device name other than `auto`, `cpu`, `gpu` or `gpu:N`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid device {0:?}; expected auto, cpu, gpu or gpu:N")]
@@ -282,6 +308,20 @@ mod tests {
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         size: 3,
     };
+
+    #[test]
+    fn devices_pick_their_gpu_and_only_auto_falls_back() {
+        let gpus = || ["first", "second"];
+        assert_eq!(Device::Cpu.pick(gpus()), Ok(None));
+        assert_eq!(Device::Auto.pick(gpus()), Ok(Some("first")));
+        assert_eq!(Device::Gpu.pick(gpus()), Ok(Some("first")));
+        assert_eq!(Device::GpuIndex(1).pick(gpus()), Ok(Some("second")));
+        assert_eq!(Device::GpuIndex(2).pick(gpus()), Err(MissingGpu(2)));
+        assert_eq!(Device::Auto.pick(Vec::<&str>::new()), Ok(None));
+        assert_eq!(Device::Gpu.pick(Vec::<&str>::new()), Err(MissingGpu(0)));
+        assert!(Device::Auto.falls_back());
+        assert!(!Device::Gpu.falls_back() && !Device::Cpu.falls_back());
+    }
 
     #[test]
     fn parses_only_supported_devices() {

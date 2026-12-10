@@ -265,11 +265,8 @@ impl From<String> for ModelSource {
 }
 
 impl ModelSource {
-    /// Resolves a local path or downloads and verifies a variant.
-    ///
-    /// `model_dir` overrides the platform model cache directory. The callback receives byte
-    /// counts while downloading and should return promptly. An existing final file with the
-    /// expected size is reused without hashing; only downloads are SHA-256 verified.
+    /// Resolves a local path, or downloads a variant as [`tafrigh::models::download`] does.
+    /// `model_dir` overrides the platform model cache directory.
     pub async fn resolve(
         &self,
         model_dir: Option<&Path>,

@@ -77,7 +77,7 @@ pub enum TranscribeEvent {
         /// Why recognition failed, as the recognizer reported it.
         error: Arc<dyn std::error::Error + Send + Sync>,
     },
-    /// All audio was decoded and segmented.
+    /// All audio was decoded and segmented. The pipeline starts the next item on it.
     Segmented {
         /// Final number of chunks.
         chunks: usize,

@@ -10,6 +10,8 @@ pub mod silero;
 
 #[cfg(any(feature = "silero", feature = "firered"))]
 mod timestamps;
+#[cfg(any(feature = "silero", feature = "firered"))]
+mod vad;
 
 use std::sync::Arc;
 use std::time::Duration;

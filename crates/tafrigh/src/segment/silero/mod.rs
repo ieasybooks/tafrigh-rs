@@ -10,15 +10,14 @@ mod model;
 
 #[cfg(test)]
 use super::timestamps;
-use super::timestamps::{StreamingTimestamps, TimestampParams};
-use model::ProbabilityStream;
+use super::timestamps::TimestampParams;
 pub use model::SileroModel;
 
 use std::time::Duration;
 
-use super::{SegmentationSession, Segmenter, SpeechSpan};
-use crate::audio::SAMPLE_RATE;
-use crate::{Error, Result};
+use super::vad::{Settings, VadSession};
+use super::{SegmentationSession, Segmenter};
+use crate::Result;
 
 /// Samples per Silero frame at 16 kHz.
 const WINDOW_SAMPLES: usize = 512;
@@ -56,36 +55,17 @@ impl Default for SileroConfig {
 }
 
 impl SileroConfig {
-    /// The full timestamp rules these settings stand for.
-    fn timestamp_params(&self) -> TimestampParams {
-        let millis = |duration: Duration| u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
-        TimestampParams {
+    /// The timestamp rules these settings stand for, once checked.
+    fn timestamp_params(&self) -> Result<TimestampParams> {
+        Settings {
             frame_samples: WINDOW_SAMPLES,
             threshold: self.threshold,
-            min_speech_ms: millis(self.min_speech),
-            max_speech_s: self.max_speech.as_secs_f64(),
-            min_silence_ms: millis(self.min_silence),
-            speech_pad_ms: millis(self.speech_pad),
-            ..TimestampParams::default()
+            min_speech: self.min_speech,
+            max_speech: self.max_speech,
+            min_silence: self.min_silence,
+            speech_pad: self.speech_pad,
         }
-    }
-
-    fn validate(&self) -> Result<()> {
-        if !(0.0..=1.0).contains(&self.threshold) {
-            return Err(Error::Config(
-                "VAD threshold must be between 0 and 1".into(),
-            ));
-        }
-        let params = self.timestamp_params();
-        let rate = f64::from(SAMPLE_RATE);
-        let min_span =
-            (WINDOW_SAMPLES as f64 + 2.0 * f64::from(params.speech_pad_ms) * rate / 1000.0) / rate;
-        if params.max_speech_s <= min_span {
-            return Err(Error::Config(format!(
-                "maximum speech duration must be above {min_span:.3}s"
-            )));
-        }
-        Ok(())
+        .timestamp_params()
     }
 }
 
@@ -99,55 +79,27 @@ pub struct SileroSegmenter {
 impl SileroSegmenter {
     /// Uses the bundled model.
     pub fn new(config: SileroConfig) -> Result<Self> {
-        Self::with_model(SileroModel::bundled()?, config)
+        let params = config.timestamp_params()?;
+        Ok(Self {
+            model: SileroModel::bundled()?,
+            params,
+        })
     }
 
     /// Uses an already loaded model, e.g. one shared with other segmenters.
     pub fn with_model(model: SileroModel, config: SileroConfig) -> Result<Self> {
-        config.validate()?;
         Ok(Self {
             model,
-            params: config.timestamp_params(),
+            params: config.timestamp_params()?,
         })
     }
 }
 
 impl Segmenter for SileroSegmenter {
     fn begin(&self) -> Result<Box<dyn SegmentationSession>> {
-        Ok(Box::new(SileroSession {
-            probs: self.model.stream()?,
-            timestamps: StreamingTimestamps::new(&self.params),
-            scratch: Vec::with_capacity(model::BATCH_FRAMES),
-            samples: 0,
-        }))
-    }
-}
-
-struct SileroSession {
-    probs: ProbabilityStream,
-    timestamps: StreamingTimestamps,
-    scratch: Vec<f32>,
-    samples: usize,
-}
-
-impl SegmentationSession for SileroSession {
-    fn push(&mut self, samples: &[f32], out: &mut Vec<SpeechSpan>) -> Result<()> {
-        self.samples += samples.len();
-        self.scratch.clear();
-        self.probs.push(samples, &mut self.scratch)?;
-        self.timestamps.push(&self.scratch, out);
-        Ok(())
-    }
-
-    fn finish(&mut self, out: &mut Vec<SpeechSpan>) -> Result<()> {
-        self.scratch.clear();
-        self.probs.finish(&mut self.scratch)?;
-        self.timestamps.push(&self.scratch, out);
-        self.timestamps.finish(self.samples, out);
-        Ok(())
-    }
-
-    fn retain_from(&self) -> usize {
-        self.timestamps.retain_from()
+        Ok(Box::new(VadSession::new(
+            self.model.stream()?,
+            &self.params,
+        )))
     }
 }

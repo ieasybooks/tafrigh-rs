@@ -4,8 +4,8 @@
 //!
 //! [`CohereRecognizer`] implements [`tafrigh::ChunkRecognizer`]. It accepts mono 16 kHz
 //! PCM chunks and returns punctuated Arabic or English text without word timings. Decoding,
-//! Silero VAD, padding and output formats stay in tafrigh. Disable gap resends when constructing
-//! a [`tafrigh::ChunkedTranscriber`]. Each recognized chunk becomes one segment. Chunks,
+//! Silero VAD, padding and output formats stay in tafrigh. Each recognized chunk becomes one
+//! segment. Chunks,
 //! including padding, must not exceed [`MAX_AUDIO_DURATION`] (31 seconds); longer input
 //! can silently lose text in the model even though the native encoder accepts it.
 //!

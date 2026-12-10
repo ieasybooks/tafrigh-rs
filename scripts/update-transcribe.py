@@ -6,15 +6,13 @@ Network access belongs to this maintenance command, never the Cargo build.
 """
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
-import tarfile
 import tempfile
-import tomllib
-from urllib.request import Request, urlopen
+
+from fetch import verified_crate
 
 
 REPOSITORY = "https://github.com/handy-computer/transcribe.cpp"
@@ -79,51 +77,6 @@ def replace_once(text, old, new, description):
     if text.count(old) != 1:
         raise ValueError(f"upstream changed: review the {description} adaptation")
     return text.replace(old, new, 1)
-
-
-def download(url):
-    request = Request(url, headers={"User-Agent": "tafrigh-native-update"})
-    # urlopen uses normal HTTPS certificate and hostname verification.
-    with urlopen(request, timeout=60) as response:
-        return response.read()
-
-
-def verified_crate(name, version, work):
-    index_url = f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
-    records = [json.loads(line) for line in download(index_url).splitlines()]
-    matches = [entry for entry in records if entry["vers"] == version]
-    if len(matches) != 1 or matches[0].get("yanked"):
-        raise ValueError(f"{name} {version} must be an available, non-yanked release")
-    checksum = matches[0]["cksum"]
-    archive_name = f"{name}-{version}.crate"
-    archive_url = f"https://static.crates.io/crates/{name}/{archive_name}"
-    archive = download(archive_url)
-    if hashlib.sha256(archive).hexdigest() != checksum:
-        raise ValueError(f"{archive_name}: crates.io index SHA-256 mismatch")
-    archive_path = work / archive_name
-    archive_path.write_bytes(archive)
-    prefix = f"{name}-{version}"
-    with tarfile.open(archive_path, "r:gz") as bundle:
-        # Crates are ordinary files in one named directory. Reject links and
-        # unexpected roots before extraction so maintenance stays in staging.
-        for member in bundle.getmembers():
-            parts = Path(member.name).parts
-            if not parts or parts[0] != prefix or ".." in parts:
-                raise ValueError(f"unexpected archive member: {member.name}")
-            if not (member.isfile() or member.isdir()):
-                raise ValueError(f"unexpected archive member type: {member.name}")
-        bundle.extractall(work, filter="data")
-    root = work / prefix
-    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    package = manifest["package"]
-    if (package["name"], package["version"], package["repository"]) != (
-        name, version, REPOSITORY
-    ):
-        raise ValueError(f"unexpected package identity in {archive_name}")
-    vcs = json.loads((root / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
-    if vcs["git"].get("dirty"):
-        raise ValueError(f"{archive_name} was packaged from a dirty checkout")
-    return root, manifest, vcs["git"]["sha1"], archive, checksum, archive_url
 
 
 def copied_bindings(safe, raw):
@@ -192,8 +145,10 @@ def validate_patches(crate, metadata, raw):
 
 def generate(crate, version, work):
     metadata = json.loads((crate / "native/upstream.json").read_text(encoding="utf-8"))
-    safe, safe_manifest, safe_commit, _, safe_hash, _ = verified_crate("transcribe-cpp", version, work)
-    raw, _, raw_commit, raw_archive, raw_hash, raw_url = verified_crate("transcribe-cpp-sys", version, work)
+    safe, safe_manifest, _, safe_entry = verified_crate("transcribe-cpp", version, work, REPOSITORY)
+    raw, _, raw_archive, raw_entry = verified_crate("transcribe-cpp-sys", version, work, REPOSITORY)
+    safe_commit, safe_hash = safe_entry["commit"], safe_entry["sha256"]
+    raw_commit, raw_hash, raw_url = raw_entry["commit"], raw_entry["sha256"], raw_entry["url"]
     if safe_commit != raw_commit:
         raise ValueError("safe and sys releases came from different upstream commits")
     requirement = safe_manifest["dependencies"]["transcribe-cpp-sys"]["version"]

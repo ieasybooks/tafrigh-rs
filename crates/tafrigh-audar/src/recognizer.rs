@@ -10,7 +10,7 @@ use crate::{AudarConfig, AudarError, DownloadProgress, MAX_THREADS, runtime};
 
 /// Audio encoder window, including any silence added around the source chunk.
 pub const MAX_AUDIO_DURATION: Duration = Duration::from_secs(30);
-const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
+const MAX_SAMPLES: usize = MAX_AUDIO_DURATION.as_secs() as usize * SAMPLE_RATE as usize;
 // The frontend needs at least two 10 ms frames, including its centered frame.
 const MIN_SAMPLES: usize = 160;
 const REQUESTS: usize = 2;
@@ -120,9 +120,9 @@ impl AudarRecognizer {
 impl ChunkRecognizer for AudarRecognizer {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         if chunk.samples.len() > MAX_SAMPLES {
-            return Err(Box::new(AudarError::Config(
-                "audio including padding exceeds the Audar limit of 30s".into(),
-            )));
+            return Err(Box::new(AudarError::Config(format!(
+                "audio including padding exceeds the Audar limit of {MAX_AUDIO_DURATION:?}"
+            ))));
         }
         if chunk.samples.len() < MIN_SAMPLES {
             return Ok(Recognition::default());
