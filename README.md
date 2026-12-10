@@ -40,7 +40,7 @@ tafrigh "https://www.youtube.com/playlist?list=…" --transcriber wit --skip-exi
 TinyASR transcribes on the CPU and includes word timings. Install the standalone [Rust TinyASR CLI](https://github.com/SuhaibAtef/tinyasr-cli) separately, make it available on `PATH`, and use its helper to download a model:
 
 ```sh
-cargo install --git https://github.com/SuhaibAtef/tinyasr-cli --locked
+cargo install --git https://github.com/SuhaibAtef/tinyasr-cli --rev 5cd09da71777c68ed39d107389cc39a1a6026d6a --locked
 tafrigh lecture.mp3 --transcriber tinyasr --min-words 5 -f srt,txt
 ```
 

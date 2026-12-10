@@ -461,7 +461,11 @@ pub struct Tools {
     #[usage(long, value_name = "PATH", default = "yt-dlp", value_hint = usage_rs::ValueHint::ExecutablePath, env = "TAFRIGH_YT_DLP")]
     pub yt_dlp: PathBuf,
 
-    /// ffmpeg executable (required with --transcriber wit, cohere or audar).
+    /// Standalone TinyASR executable, needed with --transcriber tinyasr.
+    #[usage(long, value_name = "PATH", default = "tinyasr-cli", value_hint = usage_rs::ValueHint::ExecutablePath, env = "TAFRIGH_TINYASR_CLI")]
+    pub tinyasr_cli: PathBuf,
+
+    /// ffmpeg executable (required with --transcriber wit, cohere, audar or tinyasr).
     #[usage(long, value_name = "PATH", default = "ffmpeg", value_hint = usage_rs::ValueHint::ExecutablePath, env = "TAFRIGH_FFMPEG")]
     pub ffmpeg: PathBuf,
 

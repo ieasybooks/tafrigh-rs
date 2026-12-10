@@ -14,13 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
-use tafrigh::ChunkOptions;
 use tafrigh::audio::{Decoder, Padding};
 use tafrigh::output::{BuiltinFormat, OutputMode, OutputWriter};
 use tafrigh::segment::firered::{FireRedConfig, FireRedSegmenter};
 use tafrigh::segment::silero::{SileroConfig, SileroSegmenter};
 use tafrigh::segment::{FixedWindows, Segmenter};
 use tafrigh::source::{Input, YtDlp};
+use tafrigh::{ChunkOptions, TinyAsrOptions};
 #[cfg(feature = "cohere")]
 use tafrigh_cohere::{
     CohereConfig, Device, Language, MAX_BATCH_SIZE, MAX_THREADS, ModelSource, ModelVariant,
@@ -62,16 +62,8 @@ pub enum Backend {
     Cohere(Box<CohereRun>),
     #[cfg(feature = "audar")]
     Audar(Box<AudarRun>),
-    Tinyasr(TinyAsrRun),
+    Tinyasr(TinyAsrOptions),
     Youtube(YoutubeCaptions),
-}
-
-pub struct TinyAsrRun {
-    pub model: String,
-    pub language: Option<String>,
-    pub threads: usize,
-    pub model_dir: Option<std::path::PathBuf>,
-    pub ffmpeg: std::path::PathBuf,
 }
 
 /// How audio backends decode, segment and chunk recordings.
@@ -263,6 +255,10 @@ fn check_backend_options(transcriber: Transcriber, typed: &Typed) -> Result<(), 
             ],
         ),
     };
+    if transcriber != Transcriber::Tinyasr && typed.contains("tinyasr-cli") {
+        return Err(ValidationError::field("--tinyasr-cli")
+            .reason(format!("isn't used by --transcriber {backend}")));
+    }
     match unused
         .iter()
         .find(|option| typed.contains(&option["--".len()..]))
@@ -319,7 +315,8 @@ impl Run {
                     return Err(ValidationError::field("--threads")
                         .reason("TinyASR accepts 0 (automatic) or 1–64 threads"));
                 }
-                Backend::Tinyasr(TinyAsrRun {
+                Backend::Tinyasr(TinyAsrOptions {
+                    program: args.tools.tinyasr_cli.clone(),
                     model: args.models.model.clone().unwrap_or_else(|| "ar".into()),
                     language: args.language.clone(),
                     threads,

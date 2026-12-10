@@ -38,9 +38,11 @@ Install the [standalone Rust TinyASR CLI](https://github.com/SuhaibAtef/tinyasr-
 tafrigh lecture.mp3 --transcriber tinyasr --model ar --language ar --min-words 5 -f srt,txt
 ```
 
-Tafrigh starts one CLI process per recording and reads its documented JSON output. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
+Tafrigh starts one CLI process per recording and reads its documented JSON output. Use `--tinyasr-cli` or `TAFRIGH_TINYASR_CLI` to select a TinyASR executable outside PATH. Use `--model-dir` for a different model directory and `--ffmpeg` for a different FFmpeg executable. The CLI buffers decoded audio for one recording at a time. Use `--words` to emit word-level timing files. Omit `--threads` or pass `0` to use two threads. For batch transcription with a single model load, run the standalone CLI with multiple paths.
 
 The adapter is part of MIT-licensed Tafrigh. The independent CLI, [TinyASR engine, and model weights](https://github.com/dkaraush/tinyasr#license) are distributed separately under GPL-3.0-or-later. Tafrigh communicates with the CLI through ordinary command-line arguments, local media files, and JSON. Tafrigh does not link or ship the TinyASR engine or weights.
+
+Library callers can construct `tafrigh::TinyAsr` with `tafrigh::TinyAsrOptions` and pass it to `Tafrigh::builder`. The library adapter checks for the CLI at setup and expects schema version 1, as documented by the standalone CLI. It accepts one JSON transcript per media input.
 
 ## Cohere Transcribe Arabic
 

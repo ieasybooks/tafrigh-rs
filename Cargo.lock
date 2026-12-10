@@ -2297,10 +2297,7 @@ name = "tafrigh-cli"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "indicatif",
- "serde",
- "serde_json",
  "shell-words",
  "tafrigh",
  "tafrigh-audar",

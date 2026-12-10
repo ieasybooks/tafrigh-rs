@@ -4,7 +4,6 @@
 mod cli;
 mod command;
 mod setup;
-mod tinyasr;
 mod ui;
 
 use std::process::ExitCode;
@@ -13,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tafrigh::source::Input;
-use tafrigh::{ChunkedTranscriber, Event, Tafrigh};
+use tafrigh::{ChunkedTranscriber, Event, Tafrigh, TinyAsr};
 #[cfg(feature = "audar")]
 use tafrigh_audar::AudarRecognizer;
 #[cfg(feature = "cohere")]
@@ -153,7 +152,7 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
         }
         Backend::Tinyasr(options) => {
             setup::check_tools(None, needs_ytdlp.then_some(&run.ytdlp)).await?;
-            Tafrigh::builder(tinyasr::TinyAsr::new(options).await?)
+            Tafrigh::builder(TinyAsr::new(options).await?)
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;

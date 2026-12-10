@@ -156,7 +156,12 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
   **Default:** `yt-dlp`
 
   **Environment Variable:** `TAFRIGH_YT_DLP`
-- **`--ffmpeg <PATH>`** — ffmpeg executable (required with --transcriber wit, cohere or audar).
+- **`--tinyasr-cli <PATH>`** — Standalone TinyASR executable, needed with --transcriber tinyasr.
+
+  **Default:** `tinyasr-cli`
+
+  **Environment Variable:** `TAFRIGH_TINYASR_CLI`
+- **`--ffmpeg <PATH>`** — ffmpeg executable (required with --transcriber wit, cohere, audar or tinyasr).
 
   **Default:** `ffmpeg`
 

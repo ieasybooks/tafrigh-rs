@@ -13,6 +13,7 @@ fn command() -> Command {
         "TAFRIGH_FFMPEG",
         "TAFRIGH_FFPROBE",
         "TAFRIGH_YT_DLP",
+        "TAFRIGH_TINYASR_CLI",
         "RUST_LOG",
         "CLICOLOR_FORCE",
     ] {
@@ -1344,7 +1345,7 @@ fn tinyasr_keeps_joined_words_and_continues_after_a_failed_item() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("tinyasr-cli");
+    let script = dir.path().join("tinyasr cli test executable");
     std::fs::write(
         &script,
         r#"#!/bin/sh
@@ -1370,7 +1371,9 @@ esac
         std::fs::File::create(input).unwrap();
     }
     let output = command()
-        .env("PATH", dir.path())
+        .env("PATH", "")
+        .arg("--tinyasr-cli")
+        .arg(&script)
         .args([&failed, &good])
         .args([
             "--transcriber",

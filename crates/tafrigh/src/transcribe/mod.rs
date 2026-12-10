@@ -1,6 +1,7 @@
 //! Producing timed text from media files or existing captions.
 
 mod chunked;
+mod tinyasr;
 
 use std::path::Path;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 pub use chunked::{ChunkOptions, ChunkedTranscriber, OnChunkError};
+pub use tinyasr::{TinyAsr, TinyAsrOptions};
 
 use crate::audio::AudioChunk;
 use crate::event::{Progress, TranscribeEvent};
