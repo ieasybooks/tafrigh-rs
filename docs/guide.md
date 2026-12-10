@@ -14,7 +14,7 @@ tafrigh "https://www.youtube.com/watch?v=…" --transcriber youtube --language a
 
 ## YouTube captions
 
-Every transcription command requires an explicit backend: `--transcriber wit`, `cohere`, `audar` or `youtube`. YouTube retrieves existing captions through yt-dlp and requires `--language` with one exact language code, such as `ar` or `en-US`. It accepts YouTube video, playlist and channel URLs. It does not require Wit tokens, ffmpeg or Silero, and does not download audio.
+Every transcription command requires an explicit backend: `--transcriber wit`, `cohere`, `audar`, `tinyasr` or `youtube`. YouTube retrieves existing captions through yt-dlp and requires `--language` with one exact language code, such as `ar` or `en-US`. It accepts YouTube video, playlist and channel URLs. It does not require Wit tokens, ffmpeg or Silero, and does not download audio.
 
 ```sh
 tafrigh "https://www.youtube.com/watch?v=…" --transcriber youtube --language ar -f txt,srt
@@ -30,18 +30,18 @@ Outputs use `<video id>.<format>`, such as `VIDEO_ID.txt` and `VIDEO_ID.words.sr
 
 Pass cookies, JavaScript runtime settings and playlist selection through `--yt-dlp-args`. Caption retrieval enforces its download mode, selected track and temporary output paths after those arguments. The YouTube backend rejects explicit audio-processing and Wit options, `--recursive`, `--ffmpeg` and `--ffprobe`, including their negated forms where available.
 
-## Cohere Transcribe Arabic
+## Cohere Transcribe
 
-`--transcriber cohere` runs [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026) on your machine through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). It recognizes Modern Standard Arabic, the major dialects and Arabic–English code-switching, or English with `-l en`. It needs ffmpeg, and the network only to download the model.
+`--transcriber cohere` runs Cohere's speech recognition on your machine through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), with one of two models: [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026) (V1, the default) or [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2). Both recognize Modern Standard Arabic, the major dialects and Arabic–English code-switching, or English with `-l en`. It needs ffmpeg, and the network only to download the model.
 
 ```sh
 tafrigh lecture.mp3 --transcriber cohere -f srt,txt
-tafrigh lectures/ --transcriber cohere --model q4_k_m -r -o transcripts
+tafrigh lectures/ --transcriber cohere --model v2-q8_0 -r -o transcripts
 ```
 
 ### Models
 
-`--model` picks a variant, downloaded on first use from [handy-computer/cohere-transcribe-arabic-07-2026-gguf](https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf). tafrigh pins the repository revision and each file's SHA-256, and checks the hash after downloading.
+`--model` picks a variant, downloaded on first use: V1 from [handy-computer/cohere-transcribe-arabic-07-2026-gguf](https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf), and V2, whose names start with `v2-`, from [handy-computer/cohere-transcribe-2.0-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf). tafrigh pins each repository revision and each file's SHA-256, and checks the hash after downloading.
 
 | Variant | Size | WER on FLEURS Arabic |
 |---|---|---|
@@ -53,6 +53,17 @@ tafrigh lectures/ --transcriber cohere --model q4_k_m -r -o transcripts
 | `q4_k_m` | 1.56 GB | 11.18% |
 
 The error rates come from transcribe.cpp's [model page](https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/cohere-transcribe-arabic-07-2026.md) (428 Egyptian Arabic clips). See [Speed and accuracy](#speed-and-accuracy) for tafrigh's own measurements.
+
+| V2 variant | Size |
+|---|---|
+| `v2-bf16` | 4.34 GB |
+| `v2-f16` | 4.34 GB |
+| `v2-q8_0` | 2.35 GB |
+| `v2-q6_k` | 1.84 GB |
+| `v2-q5_k_m` | 1.66 GB |
+| `v2-q4_k_m` | 1.40 GB |
+
+transcribe.cpp's [V2 model page](https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/cohere-transcribe-2.0.md) reports 9.19% WER on FLEURS Arabic for `v2-q8_0`, and every V2 precision within 0.03 points of BF16 on LibriSpeech. On 100 Arabic lectures, khutbas and Quran lessons, `v2-bf16` made fewer errors on the Quran verses quoted in them than `bf16` (4.2% against 5.9% of words) and wrote fewer repetition loops. On an RTX 4070 with GPU batch 32, the whole CLI took 13 s per hour of that audio with `v2-bf16` and 12 s with `bf16`. V2 also knows other languages, but tafrigh only offers `ar` and `en`.
 
 Models are kept in `tafrigh/models` in the user cache folder: `$XDG_CACHE_HOME` or `~/.cache` on Linux, and `~/Library/Caches` on macOS. Use `--model-dir` to keep them elsewhere, or pass a local `.gguf` file to `--model`.
 
@@ -80,7 +91,7 @@ Both CUDA archives include native code for Turing, Ampere, Ada, Hopper and Black
 
 - Cohere merges consecutive speech into chunks of up to 30 s by default (`--merge --max-chunk 30`). In tafrigh's measurements, that was more accurate and faster than Wit's 15 s chunks; see [Speed and accuracy](#speed-and-accuracy). Use `--no-merge --max-chunk 15` for shorter subtitle cues.
 - There are no word timings. Each chunk becomes one subtitle cue, so cues can be as long as the chunk. `--words` and the `words-*` formats are errors with Cohere, and `--resend-gaps` doesn't apply.
-- When the model starts repeating itself or reaches its token limit, tafrigh keeps the chunk's text up to that point, with the repeats dropped, and prints a warning.
+- When the model starts repeating itself or reaches its token limit, tafrigh keeps the chunk's text up to that point, with the repeats dropped, and prints a warning. Upstream transcribe.cpp runs V2 without this guard, so a looping chunk would keep the repeats up to the limit; tafrigh's runtime adds it.
 - Punctuation is always on.
 - A chunk, padding included, must be at most 31 s: with the default `--pad 0.5` on each side, `--max-chunk` must be at most 30. Longer inputs can silently omit speech even though transcribe.cpp advertises a 400 s encoder capacity ([upstream issue](https://github.com/handy-computer/transcribe.cpp/issues/128)). tafrigh rejects settings that exceed this limit before loading a model; reduce `--max-chunk` or `--pad`. Long recordings still work: tafrigh splits them into supported chunks.
 - The model can invent text for silence and noise. Speech detection removes them, so avoid `--vad none` on noisy recordings.
@@ -169,6 +180,21 @@ After these measurements, a repetition stop was changed to keep one copy of the 
 ### Audar model licenses
 
 Turbo weights use the [AudarAI Community License v1.0](https://www.audarai.com/license/audarai-community-license-v1.0/). Its model card permits research and limited commercial use for qualifying Community Entities; enterprise, large-scale and model-as-a-service use require an AudarAI Enterprise License. Flash uses the [AudarAI Open License v1.0](https://www.audarai.com/license/audarai-open-license-v1.0/), permitting commercial use, redistribution, fine-tuning and quantization while retaining the license and notices. Read the linked terms before choosing weights for a deployment. These terms are documented only; tafrigh adds no runtime license prompt or restriction. See the [third-party notes](../crates/tafrigh-audar/THIRD-PARTY-LICENSES.md) for pinned sources and code licenses.
+
+## TinyASR
+
+`--transcriber tinyasr` recognizes Arabic on the CPU with [TinyASR](https://github.com/dkaraush/tinyasr), a small model (62M parameters) that needs no GPU and no native libraries. It returns word timings, so `--words` and the `words-*` formats work, and each sentence it decodes becomes its own subtitle cue. Arabic is the only supported language (`--language ar` is optional).
+
+TinyASR and its models are licensed under the GPL-3.0-or-later, so release archives leave it out and a build that includes it is GPL as well. Build it from source with the `tinyasr` feature:
+
+```sh
+cargo install tafrigh-cli --locked --features tinyasr
+tafrigh lecture.mp3 --transcriber tinyasr -f srt --words
+```
+
+The first run downloads the Arabic model (31 MB) and the Silero VAD that TinyASR uses to find pauses (2 MB) from the TinyASR repository, at the same pinned commit as the bundled library source, and checks their SHA-256. tafrigh's speech detection merges speech into chunks of up to 20 s (`--merge --max-chunk 20`), and TinyASR splits each chunk at its own pauses. `--threads` sets how many chunks are recognized at once, one CPU thread each; the default uses all available CPUs.
+
+On 100 Arabic lectures, khutbas and Quran lessons, TinyASR was about as accurate as Cohere V1 and less accurate than V2 (5.7% word errors on quoted Quran verses, against 5.9% and 4.2%), with no repetition loops. It writes nothing for English speech. With 16 chunks at once on a Core i7-14700F, the CLI took 18 s per hour of audio.
 
 ## Inputs and outputs
 
@@ -370,33 +396,32 @@ let segments = transcriber.transcribe("lecture.mp3".as_ref(), &NoProgress).await
 
 To process files, folders and URLs into transcript files, use `tafrigh::Tafrigh::builder`. The library writes flat output into the current directory by default; use `.output_mode(OutputMode::TreeToTree(dir))`, `OutputMode::Flat(dir)` or `OutputMode::SideBySide` to choose another layout, `.output(OutputWriter::new().formats([BuiltinFormat::Srt]))` to choose formats, and `.recursive(true)` to include subdirectories.
 
-Custom chunk recognizers declare whether their results carry word timings through `ChunkRecognizer::word_timings()` (true by default). For a recognizer without word timings, set `ChunkOptions::resend_gaps` to `None`; `ChunkedTranscriber::new` rejects gap resends because it cannot distinguish recognized speech from missed speech without word timings. Untimed text becomes one segment covering its chunk.
+Custom chunk recognizers declare whether their results carry word timings through `ChunkRecognizer::word_timings()` (true by default). `ChunkOptions::resend_gaps` resends speech a recognizer skipped, which needs word timings; it is off by default, and the CLI turns it on for Wit. Untimed text becomes one segment covering its chunk.
 
-The `tafrigh-cohere` library recognizes Arabic (`ar`, the default) or English (`en`) locally with Cohere Transcribe Arabic 07-2026. Select a variant or load a local `.gguf` file and pair it with the same core pipeline:
+The `tafrigh-cohere` library recognizes Arabic (`ar`, the default) or English (`en`) locally with Cohere Transcribe Arabic 07-2026 or Cohere Transcribe 2.0. Select a variant or load a local `.gguf` file of either model and pair it with the same core pipeline:
 
 ```rust
 use tafrigh::segment::silero::{SileroConfig, SileroSegmenter};
 use tafrigh::{ChunkOptions, ChunkedTranscriber, NoProgress, Transcriber};
 use tafrigh_cohere::{CohereConfig, CohereRecognizer};
 
-let recognizer = CohereRecognizer::load(CohereConfig::new("q8_0")).await?;
+let recognizer = CohereRecognizer::load(CohereConfig::new("v2-q8_0")).await?;
 let segmenter = SileroSegmenter::new(SileroConfig::default())?;
-let options = ChunkOptions { resend_gaps: None, ..ChunkOptions::default() };
-let transcriber = ChunkedTranscriber::new(segmenter, recognizer, options)?;
+let transcriber = ChunkedTranscriber::new(segmenter, recognizer, ChunkOptions::default())?;
 let segments = transcriber.transcribe("lecture.mp3".as_ref(), &NoProgress).await?;
 ```
 
-Cohere returns punctuated text with one segment per chunk and no word timings. `MAX_AUDIO_DURATION` and `ChunkRecognizer::max_audio_duration()` limit audio including padding to 31 seconds, or less if the native session reports a smaller capacity. Longer input can silently lose text even below the native encoder's capacity. `ChunkedTranscriber::new` rejects oversized chunk settings, and direct `recognize` calls reject oversized PCM before queueing inference. Chunks shorter than 10 ms, which the model can't accept, give no text. The normal 15-second library chunk policy still applies; 30-second chunks with the default 0.5-second padding on each side also fit. GPU builds use Metal on Apple or the crate's `cuda` feature on NVIDIA; CPU works elsewhere. `Device::Auto` attempts the available GPU and retries loading on CPU if needed, `Device::Cpu` selects CPU, and `Device::Gpu` requires a GPU. `Device::GpuIndex(N)` selects the zero-based Nth GPU in transcribe.cpp's GPU list and fails if unavailable. `backend()` and `device_name()` show the actual choice. Model or session load failures can trigger automatic CPU fallback; inference failures are reported.
+Cohere returns punctuated text with one segment per chunk and no word timings. `MAX_AUDIO_DURATION` and `ChunkRecognizer::max_audio_duration()` limit audio including padding to 31 seconds, or less if the native session reports a smaller capacity. Longer input can silently lose text even below the native encoder's capacity. `ChunkedTranscriber::new` rejects oversized chunk settings, and direct `recognize` calls reject oversized PCM before queueing inference. Chunks shorter than 10 ms, which the model can't accept, give no text. The normal 15-second library chunk policy still applies; 30-second chunks with the default 0.5-second padding on each side also fit. GPU builds use Metal on Apple or the crate's `cuda` feature on NVIDIA; CPU works elsewhere. `Device` (shared with Audar, from `tafrigh::models`) picks where the model runs: `Device::Auto` attempts the available GPU and retries loading on CPU if needed, `Device::Cpu` selects CPU, and `Device::Gpu` requires a GPU. `Device::GpuIndex(N)` selects the zero-based Nth GPU in transcribe.cpp's GPU list and fails if unavailable. `backend()` and `device_name()` show the actual choice. Model or session load failures can trigger automatic CPU fallback; inference failures are reported.
 
 CUDA builds need the NVIDIA CUDA toolkit and its runtime libraries. CMake locates them through its normal toolkit search, including `CUDAToolkit_ROOT` or `CUDA_PATH` for a nonstandard installation. The [`tafrigh-transcribe`](../crates/tafrigh-transcribe) package bundles the pinned native source, Rust bindings and local CUDA patches; ordinary builds need no separate transcribe.cpp installation. It also supplies the CUDA runtime, cuBLAS and driver link dependencies omitted by the upstream static-library manifest. Cross-compilation and custom static CUDA-runtime configurations are not validated.
 
-Concurrent Cohere calls share one session and collect into batches up to `CohereConfig::batch_size` (8 by default); a partial batch flushes after `batch_wait` (10 ms). CPU runs one request at a time. A larger GPU batch needs more memory and can change numerical results. When the model repeats itself or reaches its token limit, the chunk keeps the text produced until then (transcribe.cpp drops the repeats) and a warning is logged. The small `cargo run -p tafrigh-cohere --release --example transcribe -- MODEL.gguf OUTPUT_DIR INPUT...` example writes text for files and folders using Silero and the core pipeline; add `--device gpu`, `--batch-size 8`, `--threads 4`, or `--chunk-seconds 30 --merge` to compare settings.
+Concurrent Cohere calls share one session and collect into batches up to `CohereConfig::batch_size` (8 by default); a partial batch flushes after `batch_wait` (10 ms). CPU runs one request at a time. A larger GPU batch needs more memory and can change numerical results. When the model repeats itself or reaches its token limit, the chunk keeps the text produced until then (transcribe.cpp drops the repeats, for V2 through tafrigh's runtime patch) and a warning is logged. The small `cargo run -p tafrigh-cohere --release --example transcribe -- MODEL.gguf OUTPUT_DIR INPUT...` example writes text for files and folders using Silero and the core pipeline; add `--device gpu`, `--batch-size 8`, `--threads 4`, or `--chunk-seconds 30 --merge` to compare settings.
 
-Model names are `bf16`, `f16`, `q8_0` (the default), `q6_k`, `q5_k_m` and `q4_k_m`. `CohereConfig::default()` selects Q8_0; `CohereConfig::new("/path/to/model.gguf")` uses an existing file directly. Downloaded variants come from the ungated `handy-computer/cohere-transcribe-arabic-07-2026-gguf` repository at the immutable `MODEL_REVISION`, with each file's SHA-256 and size pinned in code. Weights are Apache-2.0 and are not bundled in binaries.
+Model names are `bf16`, `f16`, `q8_0` (the default), `q6_k`, `q5_k_m` and `q4_k_m` for V1, and the same with a `v2-` prefix for V2. `CohereConfig::default()` selects V1 Q8_0; `CohereConfig::new("/path/to/model.gguf")` uses an existing file directly. Downloaded variants come from the ungated `handy-computer/cohere-transcribe-arabic-07-2026-gguf` and `handy-computer/cohere-transcribe-2.0-gguf` repositories at the immutable `MODEL_REVISION` and `V2_MODEL_REVISION`, with each file's SHA-256 and size pinned in code. Weights are Apache-2.0 and are not bundled in binaries.
 
 On CPU and Metal, the native runtime can memory-map model weights. Keep the model file unchanged while tafrigh uses it; replace it through a new file and rename instead of overwriting it in place. The built-in downloader already writes a temporary file and renames it.
 
-The default model directory is `$XDG_CACHE_HOME/tafrigh/models` on Linux (falling back to `~/.cache/tafrigh/models`) or `~/Library/Caches/tafrigh/models` on macOS. Set `config.model_dir = Some(path)` to override it; there is no tafrigh-specific cache environment variable. Files live under `cohere-transcribe-arabic-07-2026/`. Downloads stream to `<file>.part`, verify size and SHA-256, then rename into place. A per-file lock coordinates concurrent processes. Failed downloads remove the partial file; a partial file left by process cancellation is restarted on the next attempt. An existing final file with the right size skips downloading and rehashing. Remove that file to force a fresh verified download if it was modified.
+The default model directory is `$XDG_CACHE_HOME/tafrigh/models` on Linux (falling back to `~/.cache/tafrigh/models`) or `~/Library/Caches/tafrigh/models` on macOS. Set `config.model_dir = Some(path)` to override it; there is no tafrigh-specific cache environment variable. Files live under `cohere-transcribe-arabic-07-2026/` and `cohere-transcribe-2.0/`. Downloads stream to `<file>.part`, verify size and SHA-256, then rename into place. A per-file lock coordinates concurrent processes. Failed downloads remove the partial file; a partial file left by process cancellation is restarted on the next attempt. An existing final file with the right size skips downloading and rehashing. Remove that file to force a fresh verified download if it was modified.
 
 `CohereRecognizer::load_with_progress(config, |progress| { /* progress.downloaded, progress.total */ }).await?` reports downloaded bytes for a CLI or application progress bar. `ModelSource::resolve` can also download weights without loading the model. Callbacks should return promptly and are not invoked for local or already cached files.
 
@@ -419,14 +444,18 @@ YouTube validation, track selection, JSON3 parsing and word timings live in `taf
 |---|---|
 | [`tafrigh`](https://crates.io/crates/tafrigh) | the core: decoding, Silero and FireRed VAD, chunking, output formats |
 | [`tafrigh-wit`](https://crates.io/crates/tafrigh-wit) | the Wit.ai recognizer |
-| [`tafrigh-cohere`](../crates/tafrigh-cohere) | local Cohere Transcribe Arabic through transcribe.cpp |
-| [`tafrigh-transcribe`](../crates/tafrigh-transcribe) | pinned native runtime and bindings with local CUDA fixes |
+| [`tafrigh-cohere`](../crates/tafrigh-cohere) | local Cohere Transcribe (Arabic 07-2026 and 2.0) through transcribe.cpp |
+| [`tafrigh-transcribe`](../crates/tafrigh-transcribe) | pinned transcribe.cpp runtime and bindings with local Cohere patches |
+| [`tafrigh-audar`](../crates/tafrigh-audar) | local Audar-ASR V1 through llama.cpp |
+| [`tafrigh-llama`](../crates/tafrigh-llama) | pinned llama.cpp runtime and bindings sharing transcribe.cpp's ggml |
+| [`tafrigh-tinyasr`](../crates/tafrigh-tinyasr) | local TinyASR Arabic on the CPU (GPL-3.0-or-later) |
+| [`tafrigh-tinyasr-runtime`](../crates/tafrigh-tinyasr-runtime) | unchanged copy of the TinyASR library (GPL-3.0-or-later) |
 | [`tafrigh-youtube`](../crates/tafrigh-youtube) | existing YouTube captions through yt-dlp |
 | [`tafrigh-cli`](https://crates.io/crates/tafrigh-cli) | the `tafrigh` command |
 
 ## Differences from the Python version
 
-- Wit.ai speech recognition, Cohere Transcribe Arabic on your machine, and existing YouTube captions; Whisper isn't supported yet.
+- Wit.ai speech recognition, Cohere Transcribe, Audar and TinyASR on your machine, and existing YouTube captions; Whisper isn't supported yet.
 - Silero VAD instead of auditok, so long speech is split at pauses rather than at fixed lengths.
 - Subtitle cues follow what Wit hears, so they're shorter.
 - `--yt-dlp-args` takes yt-dlp command-line arguments instead of JSON.
@@ -437,7 +466,7 @@ The Rust version is pinned in `rust-toolchain.toml`. Run `mise install` from the
 
 ffmpeg tracks the latest stable release, while yt-dlp tracks the latest [official nightly build](https://github.com/yt-dlp/yt-dlp#update-channels), including prereleases, through a mise backend alias. Run `mise upgrade ffmpeg yt-dlp` to update installed copies; the other tools keep their configured version requirements. CI installs the same media tools through mise.
 
-The root package is `tafrigh-cli`, with its source in `src/`. The `tafrigh`, `tafrigh-wit`, `tafrigh-youtube`, `tafrigh-cohere` and `tafrigh-transcribe` libraries live under `crates/`. All six packages are workspace members and are selected by default when running Cargo from the root. Cohere builds require CMake and a C++ compiler; tests use a real model only when `TAFRIGH_TEST_COHERE_MODEL=/path/to/model.gguf` is set. See [AGENTS.md](../AGENTS.md) for verification commands and project conventions.
+The root package is `tafrigh-cli`, with its source in `src/`. The libraries in the table above live under `crates/`. All ten packages are workspace members and are selected by default when running Cargo from the root. Cohere builds require CMake and a C++ compiler; tests use a real model only when `TAFRIGH_TEST_COHERE_MODEL=/path/to/model.gguf` is set. See [AGENTS.md](../AGENTS.md) for verification commands and project conventions.
 
 After changing the CLI, regenerate `docs/cli.md` and `docs/tafrigh.1` from the repository root:
 

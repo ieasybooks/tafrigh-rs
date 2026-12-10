@@ -1,18 +1,71 @@
-//! Shared model cache and verified downloads, enabled by the `models` feature.
+//! What the local model backends share, enabled by the `models` feature: where a model runs,
+//! the model cache, and verified downloads.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-/// Integrity metadata pinned from the repository's Git LFS pointers.
+/// Native inference threads the ggml runtime of the GGUF backends can use at most.
+pub const MAX_THREADS: usize = 512;
+
+/// Where a local model runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Device {
+    /// The first GPU this build supports, or the CPU if there is none or loading fails.
+    #[default]
+    Auto,
+    /// The CPU.
+    Cpu,
+    /// The first GPU; never falls back to the CPU.
+    Gpu,
+    /// The zero-based Nth GPU; never falls back to the CPU.
+    GpuIndex(usize),
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Cpu => f.write_str("cpu"),
+            Self::Gpu => f.write_str("gpu"),
+            Self::GpuIndex(index) => write!(f, "gpu:{index}"),
+        }
+    }
+}
+
+/// A device name other than `auto`, `cpu`, `gpu` or `gpu:N`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid device {0:?}; expected auto, cpu, gpu or gpu:N")]
+pub struct InvalidDevice(pub String);
+
+impl FromStr for Device {
+    type Err = InvalidDevice;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "cpu" => Ok(Self::Cpu),
+            "gpu" => Ok(Self::Gpu),
+            _ => value
+                .strip_prefix("gpu:")
+                .filter(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|index| index.parse().ok())
+                .map(Self::GpuIndex)
+                .ok_or_else(|| InvalidDevice(value.into())),
+        }
+    }
+}
+
+/// A pinned model file: its name, size and SHA-256.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelMetadata {
     /// Filename inside the model repository and cache folder.
     pub filename: &'static str,
-    /// SHA-256 of the complete GGUF file, verified before cache publication.
+    /// SHA-256 of the complete file, verified before cache publication.
     pub sha256: &'static str,
     /// Exact expected file length in bytes.
     pub size: u64,
@@ -69,6 +122,20 @@ pub fn default_model_dir() -> Result<PathBuf, ModelDownloadError> {
     dirs::cache_dir()
         .map(|directory| directory.join("tafrigh/models"))
         .ok_or(ModelDownloadError::CacheDirectory)
+}
+
+/// The cache folder of one model: `folder` inside `model_dir`, or inside [`default_model_dir`]
+/// when there is no override.
+pub fn model_folder(model_dir: Option<&Path>, folder: &str) -> Result<PathBuf, ModelDownloadError> {
+    Ok(match model_dir {
+        Some(directory) => directory.join(folder),
+        None => default_model_dir()?.join(folder),
+    })
+}
+
+/// The download URL of the folder holding a Hugging Face repository's files at `revision`.
+pub fn hugging_face(repository: &str, revision: &str) -> String {
+    format!("https://huggingface.co/{repository}/resolve/{revision}")
 }
 
 async fn cached(path: &Path, size: u64) -> Result<bool, ModelDownloadError> {
@@ -215,6 +282,19 @@ mod tests {
         sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         size: 3,
     };
+
+    #[test]
+    fn parses_only_supported_devices() {
+        for device in ["auto", "cpu", "gpu", "gpu:0", "gpu:12"] {
+            assert_eq!(device.parse::<Device>().unwrap().to_string(), device);
+        }
+        for invalid in ["cuda", "gpu:", "gpu:-1", "gpu:+1", "gpu:one"] {
+            assert_eq!(
+                invalid.parse::<Device>(),
+                Err(InvalidDevice(invalid.into()))
+            );
+        }
+    }
 
     #[tokio::test]
     async fn download_verifies_publishes_and_reports_progress() {

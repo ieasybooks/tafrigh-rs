@@ -25,11 +25,6 @@ impl Segment {
         }
     }
 
-    /// Length in seconds.
-    pub fn duration(&self) -> f64 {
-        self.end - self.start
-    }
-
     /// Number of whitespace-separated words in the text.
     pub fn word_count(&self) -> usize {
         self.text.split_whitespace().count()

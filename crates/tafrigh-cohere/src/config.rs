@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use tafrigh::models::{Device, MAX_THREADS};
+
 use crate::{CohereError, ModelSource};
 
 /// Largest supported GPU batch.
 pub const MAX_BATCH_SIZE: usize = 64;
-/// Native ggml thread-mask capacity; session thread counts must not exceed this.
-pub const MAX_THREADS: usize = 512;
 
 /// The model's two supported language hints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,53 +46,6 @@ impl FromStr for Language {
             _ => Err(CohereError::Config(format!(
                 "unsupported Cohere language {value:?}; expected ar or en"
             ))),
-        }
-    }
-}
-
-/// Where the model runs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Device {
-    /// Try the build's GPU, falling back to CPU if GPU loading fails or none is available.
-    #[default]
-    Auto,
-    /// Require CPU execution.
-    Cpu,
-    /// Require an available GPU; never fall back to CPU.
-    Gpu,
-    /// Require the zero-based Nth GPU in transcribe.cpp's enumerated GPU list.
-    GpuIndex(usize),
-}
-
-impl fmt::Display for Device {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::Cpu => f.write_str("cpu"),
-            Self::Gpu => f.write_str("gpu"),
-            Self::GpuIndex(index) => write!(f, "gpu:{index}"),
-        }
-    }
-}
-
-impl FromStr for Device {
-    type Err = CohereError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "cpu" => Ok(Self::Cpu),
-            "gpu" => Ok(Self::Gpu),
-            _ => value
-                .strip_prefix("gpu:")
-                .filter(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|index| index.parse().ok())
-                .map(Self::GpuIndex)
-                .ok_or_else(|| {
-                    CohereError::Config(format!(
-                        "invalid Cohere device {value:?}; expected auto, cpu, gpu or gpu:N"
-                    ))
-                }),
         }
     }
 }
@@ -175,17 +128,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_only_supported_languages_and_devices() {
+    fn parses_only_supported_languages() {
         for language in ["ar", "en"] {
             assert_eq!(language.parse::<Language>().unwrap().to_string(), language);
         }
         assert!("fr".parse::<Language>().is_err());
-        for device in ["auto", "cpu", "gpu", "gpu:0", "gpu:12"] {
-            assert_eq!(device.parse::<Device>().unwrap().to_string(), device);
-        }
-        for invalid in ["cuda", "gpu:", "gpu:-1", "gpu:+1", "gpu:one"] {
-            assert!(invalid.parse::<Device>().is_err(), "{invalid}");
-        }
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub use tafrigh::models::{DownloadProgress, ModelMetadata};
-use tafrigh::models::{default_model_dir, download};
+use tafrigh::models::{download, hugging_face, model_folder};
 
 use crate::AudarError;
 
@@ -209,21 +209,13 @@ impl ModelSource {
                 mmproj: mmproj.clone(),
             }),
             Self::Variant(variant) => {
-                let root = match model_dir {
-                    Some(directory) => directory.to_owned(),
-                    None => default_model_dir()?,
-                };
                 let folder = if variant.is_turbo() {
                     "audar-asr-v1-turbo"
                 } else {
                     "audar-asr-v1-flash"
                 };
-                let directory = root.join(folder);
-                let base = format!(
-                    "https://huggingface.co/{}/resolve/{}",
-                    variant.repository(),
-                    variant.revision()
-                );
+                let directory = model_folder(model_dir, folder)?;
+                let base = hugging_face(variant.repository(), variant.revision());
                 let decoder = download(&directory, variant.metadata(), &base, progress).await?;
                 let mmproj =
                     download(&directory, variant.mmproj_metadata(), &base, progress).await?;

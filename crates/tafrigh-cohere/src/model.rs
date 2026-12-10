@@ -2,43 +2,63 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use tafrigh::models::download;
 pub use tafrigh::models::{DownloadProgress, ModelMetadata};
+use tafrigh::models::{download, hugging_face, model_folder};
 
 use crate::CohereError;
 
-/// Immutable revision of the official transcribe.cpp GGUF distribution.
+/// Immutable revision of the official transcribe.cpp GGUF distribution of Cohere Transcribe
+/// Arabic 07-2026 (V1).
 pub const MODEL_REVISION: &str = "11a54d6895f94cce78d0ece142b8e552e7822539";
-const MODEL_REPOSITORY: &str = "handy-computer/cohere-transcribe-arabic-07-2026-gguf";
-const MODEL_FOLDER: &str = "cohere-transcribe-arabic-07-2026";
+/// Immutable revision of the official transcribe.cpp GGUF distribution of Cohere Transcribe 2.0.
+pub const V2_MODEL_REVISION: &str = "c5ee570b152bafdede71a08da15a10526d889209";
 
-/// Published Cohere GGUF variants. `Q8_0` is the default.
+/// Published Cohere GGUF variants: Cohere Transcribe Arabic 07-2026 (V1) and Cohere
+/// Transcribe 2.0 (V2), each in six precisions. V1 `Q8_0` is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelVariant {
-    /// Brain floating point, 16-bit weights.
+    /// V1, brain floating point, 16-bit weights.
     Bf16,
-    /// Half-precision floating point weights.
+    /// V1, half-precision floating point weights.
     F16,
-    /// Eight-bit quantization, the default balance of size and accuracy.
+    /// V1, eight-bit quantization, the default balance of size and accuracy.
     #[default]
     Q8,
-    /// Six-bit K quantization.
+    /// V1, six-bit K quantization.
     Q6K,
-    /// Mixed five-bit K quantization.
+    /// V1, mixed five-bit K quantization.
     Q5KM,
-    /// Mixed four-bit K quantization, the smallest variant.
+    /// V1, mixed four-bit K quantization, the smallest V1 variant.
     Q4KM,
+    /// V2, brain floating point, 16-bit weights.
+    V2Bf16,
+    /// V2, half-precision floating point weights.
+    V2F16,
+    /// V2, eight-bit quantization.
+    V2Q8,
+    /// V2, six-bit K quantization.
+    V2Q6K,
+    /// V2, mixed five-bit K quantization.
+    V2Q5KM,
+    /// V2, mixed four-bit K quantization, the smallest variant.
+    V2Q4KM,
 }
 
 impl ModelVariant {
-    /// All supported variants, in decreasing precision order.
-    pub const ALL: [Self; 6] = [
+    /// All supported variants: V1 then V2, each in decreasing precision order.
+    pub const ALL: [Self; 12] = [
         Self::Bf16,
         Self::F16,
         Self::Q8,
         Self::Q6K,
         Self::Q5KM,
         Self::Q4KM,
+        Self::V2Bf16,
+        Self::V2F16,
+        Self::V2Q8,
+        Self::V2Q6K,
+        Self::V2Q5KM,
+        Self::V2Q4KM,
     ];
 
     /// Name accepted by model selection.
@@ -50,10 +70,51 @@ impl ModelVariant {
             Self::Q6K => "q6_k",
             Self::Q5KM => "q5_k_m",
             Self::Q4KM => "q4_k_m",
+            Self::V2Bf16 => "v2-bf16",
+            Self::V2F16 => "v2-f16",
+            Self::V2Q8 => "v2-q8_0",
+            Self::V2Q6K => "v2-q6_k",
+            Self::V2Q5KM => "v2-q5_k_m",
+            Self::V2Q4KM => "v2-q4_k_m",
         }
     }
 
-    /// Pinned size and SHA-256 for this variant at [`MODEL_REVISION`].
+    /// Whether this is a Cohere Transcribe 2.0 variant.
+    pub fn is_v2(self) -> bool {
+        matches!(
+            self,
+            Self::V2Bf16 | Self::V2F16 | Self::V2Q8 | Self::V2Q6K | Self::V2Q5KM | Self::V2Q4KM
+        )
+    }
+
+    /// Hugging Face repository of this variant's GGUF distribution.
+    pub fn repository(self) -> &'static str {
+        if self.is_v2() {
+            "handy-computer/cohere-transcribe-2.0-gguf"
+        } else {
+            "handy-computer/cohere-transcribe-arabic-07-2026-gguf"
+        }
+    }
+
+    /// Pinned repository revision: [`MODEL_REVISION`] or [`V2_MODEL_REVISION`].
+    pub fn revision(self) -> &'static str {
+        if self.is_v2() {
+            V2_MODEL_REVISION
+        } else {
+            MODEL_REVISION
+        }
+    }
+
+    /// Cache folder shared by every precision of this model.
+    fn folder(self) -> &'static str {
+        if self.is_v2() {
+            "cohere-transcribe-2.0"
+        } else {
+            "cohere-transcribe-arabic-07-2026"
+        }
+    }
+
+    /// Pinned size and SHA-256 for this variant at its [`Self::revision`].
     pub fn metadata(self) -> ModelMetadata {
         let (filename, sha256, size) = match self {
             Self::Bf16 => (
@@ -86,6 +147,36 @@ impl ModelVariant {
                 "4671080cd10ffc6166e1e1b36216f9b51e1455f170d55c59cff7b81332ad4621",
                 1_558_162_848,
             ),
+            Self::V2Bf16 => (
+                "cohere-transcribe-2.0-BF16.gguf",
+                "d8d3d340370814d4b1d0cf768cb3a7ea9aa47902b978f9108d413a1714e5cd96",
+                4_343_263_616,
+            ),
+            Self::V2F16 => (
+                "cohere-transcribe-2.0-F16.gguf",
+                "f5a2c13d6c99ec4f86a9107c997b776bb025c934f4b517985b409b26e8bee3f2",
+                4_343_263_616,
+            ),
+            Self::V2Q8 => (
+                "cohere-transcribe-2.0-Q8_0.gguf",
+                "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+                2_352_361_856,
+            ),
+            Self::V2Q6K => (
+                "cohere-transcribe-2.0-Q6_K.gguf",
+                "917dce43b6fa76512bb33d1beb80b67e626e578b0fb7791639bf3de2ffb08f09",
+                1_838_045_568,
+            ),
+            Self::V2Q5KM => (
+                "cohere-transcribe-2.0-Q5_K_M.gguf",
+                "dc4636fdfaee6f073eedc9f596277571b0d8ae978d5cb350aea1b68f9b1d6c72",
+                1_660_023_168,
+            ),
+            Self::V2Q4KM => (
+                "cohere-transcribe-2.0-Q4_K_M.gguf",
+                "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890",
+                1_404_711_296,
+            ),
         };
         ModelMetadata {
             filename,
@@ -105,9 +196,15 @@ impl FromStr for ModelVariant {
     type Err = CohereError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL.into_iter().find(|variant| variant.name() == value).ok_or_else(|| {
-            CohereError::Config(format!("unknown Cohere variant {value:?}; expected bf16, f16, q8_0, q6_k, q5_k_m or q4_k_m"))
-        })
+        Self::ALL
+            .into_iter()
+            .find(|variant| variant.name() == value)
+            .ok_or_else(|| {
+                CohereError::Config(format!(
+                    "unknown Cohere variant {value:?}; expected {}",
+                    Self::ALL.map(Self::name).join(", ")
+                ))
+            })
     }
 }
 
@@ -181,28 +278,12 @@ impl ModelSource {
         match self {
             Self::Local(path) => Ok(path.clone()),
             Self::Variant(variant) => {
-                let directory = match model_dir {
-                    Some(directory) => directory.to_owned(),
-                    None => default_model_dir()?,
-                };
-                let base_url =
-                    format!("https://huggingface.co/{MODEL_REPOSITORY}/resolve/{MODEL_REVISION}");
-                download(
-                    &directory.join(MODEL_FOLDER),
-                    variant.metadata(),
-                    &base_url,
-                    progress,
-                )
-                .await
-                .map_err(Into::into)
+                let folder = model_folder(model_dir, variant.folder())?;
+                let base_url = hugging_face(variant.repository(), variant.revision());
+                Ok(download(&folder, variant.metadata(), &base_url, progress).await?)
             }
         }
     }
-}
-
-/// Platform cache folder with `tafrigh/models` appended.
-pub fn default_model_dir() -> Result<PathBuf, CohereError> {
-    tafrigh::models::default_model_dir().map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -221,5 +302,21 @@ mod tests {
             assert!(metadata.size > 1_000_000_000);
         }
         assert!("q3".parse::<ModelVariant>().is_err());
+        assert!("v2".parse::<ModelVariant>().is_err());
+        let v2: Vec<_> = ModelVariant::ALL
+            .into_iter()
+            .filter(|v| v.is_v2())
+            .collect();
+        assert_eq!(v2.len(), 6);
+        for variant in ModelVariant::ALL {
+            assert_eq!(variant.is_v2(), variant.name().starts_with("v2-"));
+            assert_eq!(
+                variant.is_v2(),
+                variant
+                    .metadata()
+                    .filename
+                    .starts_with("cohere-transcribe-2.0-")
+            );
+        }
     }
 }

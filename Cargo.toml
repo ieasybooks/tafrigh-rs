@@ -17,11 +17,14 @@ path = "src/main.rs"
 doc = false
 
 [features]
-## `--transcriber cohere`: Cohere Transcribe Arabic on this machine. Building it needs CMake and a
-## C++ compiler.
+## `--transcriber cohere`: Cohere Transcribe (Arabic 07-2026 and 2.0) on this machine. Building it
+## needs CMake and a C++ compiler.
 cohere = ["dep:tafrigh-cohere"]
 ## Audar-ASR V1 Turbo and Flash; requires CMake, a C++ compiler and libclang.
 audar = ["dep:tafrigh-audar"]
+## `--transcriber tinyasr`: TinyASR Arabic on the CPU. TinyASR is GPL-3.0-or-later, so a build
+## with this feature is too; release archives leave it out.
+tinyasr = ["dep:tafrigh-tinyasr"]
 ## Local recognizers on NVIDIA GPUs. Building it also needs the CUDA toolkit.
 cuda = ["cohere", "tafrigh-cohere/cuda", "tafrigh-audar?/cuda"]
 
@@ -31,6 +34,7 @@ tafrigh-wit = { path = "crates/tafrigh-wit", version = "0.5.0" }
 tafrigh-youtube = { path = "crates/tafrigh-youtube", version = "0.5.0" }
 tafrigh-cohere = { path = "crates/tafrigh-cohere", version = "0.5.0", optional = true }
 tafrigh-audar = { path = "crates/tafrigh-audar", version = "0.5.0", optional = true }
+tafrigh-tinyasr = { path = "crates/tafrigh-tinyasr", version = "0.5.0", optional = true }
 anyhow.workspace = true
 indicatif.workspace = true
 shell-words.workspace = true
@@ -49,8 +53,8 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = ["crates/tafrigh", "crates/tafrigh-wit", "crates/tafrigh-youtube", "crates/tafrigh-cohere", "crates/tafrigh-transcribe", "crates/tafrigh-llama", "crates/tafrigh-audar"]
-default-members = [".", "crates/tafrigh", "crates/tafrigh-wit", "crates/tafrigh-youtube", "crates/tafrigh-cohere", "crates/tafrigh-transcribe", "crates/tafrigh-llama", "crates/tafrigh-audar"]
+members = ["crates/tafrigh", "crates/tafrigh-wit", "crates/tafrigh-youtube", "crates/tafrigh-cohere", "crates/tafrigh-transcribe", "crates/tafrigh-llama", "crates/tafrigh-audar", "crates/tafrigh-tinyasr-runtime", "crates/tafrigh-tinyasr"]
+default-members = [".", "crates/tafrigh", "crates/tafrigh-wit", "crates/tafrigh-youtube", "crates/tafrigh-cohere", "crates/tafrigh-transcribe", "crates/tafrigh-llama", "crates/tafrigh-audar", "crates/tafrigh-tinyasr-runtime", "crates/tafrigh-tinyasr"]
 
 [workspace.package]
 edition = "2024"

@@ -11,6 +11,11 @@ pub use padding::{Padding, PaddingFill};
 /// Sample rate of all PCM handled by this crate (mono, signed 16-bit).
 pub const SAMPLE_RATE: u32 = 16_000;
 
+/// A sample on the [-1, 1) scale speech models take.
+pub fn sample_to_f32(sample: i16) -> f32 {
+    f32::from(sample) / 32768.0
+}
+
 /// Duration of `samples` samples at [`SAMPLE_RATE`], in seconds.
 pub(crate) fn samples_to_seconds(samples: usize) -> f64 {
     samples as f64 / f64::from(SAMPLE_RATE)
@@ -49,6 +54,11 @@ pub struct AudioChunk {
 }
 
 impl AudioChunk {
+    /// The samples, padding included, on the [-1, 1) scale speech models take.
+    pub fn pcm_f32(&self) -> Vec<f32> {
+        self.samples.iter().copied().map(sample_to_f32).collect()
+    }
+
     /// Duration of the audio actually sent, padding included.
     pub fn audio_duration(&self) -> Duration {
         Duration::from_secs_f64(samples_to_seconds(self.samples.len()))
@@ -78,6 +88,18 @@ impl AudioChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_pcm_without_clipping_or_offset() {
+        let chunk = AudioChunk {
+            index: 0,
+            start: 0.0,
+            end: 0.0,
+            lead_in: 0.0,
+            samples: vec![i16::MIN, 0, 16384, i16::MAX],
+        };
+        assert_eq!(chunk.pcm_f32(), [-1.0, 0.0, 0.5, 32767.0 / 32768.0]);
+    }
 
     #[test]
     fn wav_header_describes_the_samples() {

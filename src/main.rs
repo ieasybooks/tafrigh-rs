@@ -1,4 +1,4 @@
-//! `tafrigh`: transcribe with Wit.ai or Cohere Transcribe Arabic, or retrieve existing
+//! `tafrigh`: transcribe with Wit.ai or a local recognizer, or retrieve existing
 //! [YouTube](https://www.youtube.com) captions.
 
 mod cli;
@@ -12,14 +12,22 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tafrigh::source::Input;
-use tafrigh::{ChunkedTranscriber, Event, Tafrigh};
+use tafrigh::{Event, Tafrigh};
 #[cfg(feature = "audar")]
 use tafrigh_audar::AudarRecognizer;
 #[cfg(feature = "cohere")]
 use tafrigh_cohere::CohereRecognizer;
+#[cfg(feature = "tinyasr")]
+use tafrigh_tinyasr::TinyAsrRecognizer;
 use tafrigh_wit::{WitError, WitRecognizer};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(feature = "audar")]
+use crate::setup::AudarRun;
+#[cfg(feature = "cohere")]
+use crate::setup::CohereRun;
+#[cfg(feature = "tinyasr")]
+use crate::setup::TinyasrRun;
 use crate::setup::{Backend, Plan, Run};
 use crate::ui::Ui;
 
@@ -79,12 +87,10 @@ fn transcribe(run: Run) -> ExitCode {
 
 async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
     // Before anything touches the network, so a missing program fails fast.
-    let needs_ytdlp = run.inputs.iter().any(Input::is_url);
+    let ytdlp = run.inputs.iter().any(Input::is_url).then_some(&run.ytdlp);
     let builder = match run.backend {
         Backend::Wit(wit) => {
-            let audio = wit.audio;
-            setup::check_tools(Some(&audio.decoder), needs_ytdlp.then_some(&run.ytdlp)).await?;
-            let segmenter = audio.segmenter.build()?;
+            let audio = wit.audio.ready(ytdlp).await?;
             let tokens = wit.wit.tokens.len();
             let recognizer = WitRecognizer::new(wit.wit)
                 .await
@@ -99,56 +105,56 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
                 "Wit.ai: {tokens} token(s), language {}",
                 recognizer.language()
             );
-            let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
-                .with_decoder(audio.decoder);
-            Tafrigh::builder(transcriber)
+            audio.pipeline(recognizer)?
         }
         #[cfg(feature = "cohere")]
-        Backend::Cohere(cohere) => {
-            let audio = cohere.audio;
-            setup::check_tools(Some(&audio.decoder), needs_ytdlp.then_some(&run.ytdlp)).await?;
-            let segmenter = audio.segmenter.build()?;
-            let model = cohere.cohere.model.clone();
-            let download = ui.download(format!("Cohere Transcribe Arabic {model}"));
-            let recognizer = CohereRecognizer::load_with_progress(cohere.cohere, |progress| {
-                download.update(progress.downloaded, progress.total);
+        Backend::Cohere(run) => {
+            let CohereRun { audio, cohere } = *run;
+            let audio = audio.ready(ytdlp).await?;
+            let model = cohere.model.clone();
+            let recognizer = load(ui, format!("Cohere Transcribe {model}"), async |progress| {
+                CohereRecognizer::load_with_progress(cohere, progress).await
             })
-            .await;
-            download.finish();
-            let recognizer = recognizer.context("setting up Cohere Transcribe Arabic")?;
+            .await?;
             tracing::info!(
-                "Cohere Transcribe Arabic: {model} on {} ({}), max batch {}, native inference threads {}",
+                "Cohere Transcribe {model} on {} ({}), max batch {}, native inference threads {}",
                 recognizer.backend(),
                 recognizer.device_name(),
                 recognizer.batch_size(),
                 recognizer.threads()
             );
-            let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
-                .with_decoder(audio.decoder);
-            Tafrigh::builder(transcriber)
+            audio.pipeline(recognizer)?
         }
         #[cfg(feature = "audar")]
-        Backend::Audar(audar) => {
-            let audio = audar.audio;
-            setup::check_tools(Some(&audio.decoder), needs_ytdlp.then_some(&run.ytdlp)).await?;
-            let segmenter = audio.segmenter.build()?;
-            let model = audar.audar.model.clone();
-            let download = ui.download(format!("Audar-ASR V1 {model}"));
-            let recognizer = AudarRecognizer::load_with_progress(audar.audar, |progress| {
-                download.update(progress.downloaded, progress.total);
+        Backend::Audar(run) => {
+            let AudarRun { audio, audar } = *run;
+            let audio = audio.ready(ytdlp).await?;
+            let model = audar.model.clone();
+            let recognizer = load(ui, format!("Audar-ASR V1 {model}"), async |progress| {
+                AudarRecognizer::load_with_progress(audar, progress).await
             })
-            .await;
-            download.finish();
-            let recognizer = recognizer.context("setting up Audar-ASR V1")?;
+            .await?;
             tracing::info!(
-                "Audar-ASR V1: {model} on {} ({}), native inference threads {}",
+                "Audar-ASR V1 {model} on {} ({}), native inference threads {}",
                 recognizer.backend(),
                 recognizer.device_name(),
                 recognizer.threads()
             );
-            let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
-                .with_decoder(audio.decoder);
-            Tafrigh::builder(transcriber)
+            audio.pipeline(recognizer)?
+        }
+        #[cfg(feature = "tinyasr")]
+        Backend::Tinyasr(run) => {
+            let TinyasrRun { audio, tinyasr } = *run;
+            let audio = audio.ready(ytdlp).await?;
+            let recognizer = load(ui, "TinyASR Arabic".into(), async |progress| {
+                TinyAsrRecognizer::load_with_progress(tinyasr, progress).await
+            })
+            .await?;
+            tracing::info!(
+                "TinyASR Arabic on the CPU, {} chunks at once",
+                recognizer.threads()
+            );
+            audio.pipeline(recognizer)?
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;
@@ -176,20 +182,27 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
     })
 }
 
+/// Loads a local model as `what`, downloading it first if needed, with a progress bar.
+#[cfg(any(feature = "cohere", feature = "audar", feature = "tinyasr"))]
+async fn load<R, E: Into<anyhow::Error>>(
+    ui: &Ui,
+    what: String,
+    load: impl AsyncFnOnce(&(dyn Fn(tafrigh::models::DownloadProgress) + Send + Sync)) -> Result<R, E>,
+) -> anyhow::Result<R> {
+    let download = ui.download(what.clone());
+    let loaded = load(&|progress| download.update(progress.downloaded, progress.total)).await;
+    download.finish();
+    loaded
+        .map_err(Into::into)
+        .with_context(|| format!("setting up {what}"))
+}
+
 fn init_logging(verbose: u8, ui: &Ui) {
+    // A target matches by prefix, so `tafrigh` covers the binary and every `tafrigh_*` library.
     let default = match verbose {
-        0 => {
-            "warn,tafrigh=info,tafrigh_wit=info,tafrigh_cohere=info,tafrigh_audar=info,tafrigh_youtube=info,\
-             tafrigh_cli=info,transcribe_cpp=error"
-        }
-        1 => {
-            "warn,tafrigh=debug,tafrigh_wit=debug,tafrigh_cohere=debug,tafrigh_audar=debug,tafrigh_youtube=debug,\
-             tafrigh_cli=debug,transcribe_cpp=info"
-        }
-        _ => {
-            "info,tafrigh=trace,tafrigh_wit=trace,tafrigh_cohere=trace,tafrigh_audar=trace,tafrigh_youtube=trace,\
-             tafrigh_cli=trace,transcribe_cpp=debug"
-        }
+        0 => "warn,tafrigh=info,transcribe_cpp=error",
+        1 => "warn,tafrigh=debug,transcribe_cpp=info",
+        _ => "info,tafrigh=trace,transcribe_cpp=debug",
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
     tracing_subscriber::fmt()

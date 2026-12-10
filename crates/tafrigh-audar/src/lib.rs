@@ -31,11 +31,11 @@ mod recognizer;
 mod runtime;
 mod text;
 
-pub use config::{AudarConfig, Device, MAX_THREADS};
+pub use config::AudarConfig;
 pub use error::AudarError;
 pub use model::{
     DownloadProgress, FLASH_REVISION, ModelFiles, ModelMetadata, ModelSource, ModelVariant,
     TURBO_REVISION,
 };
 pub use recognizer::{AudarRecognizer, MAX_AUDIO_DURATION};
-pub use tafrigh::models::default_model_dir;
+pub use tafrigh::models::{Device, MAX_THREADS};

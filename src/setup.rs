@@ -14,17 +14,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
-use tafrigh::ChunkOptions;
 use tafrigh::audio::{Decoder, Padding};
 use tafrigh::output::{BuiltinFormat, OutputMode, OutputWriter};
 use tafrigh::segment::firered::{FireRedConfig, FireRedSegmenter};
 use tafrigh::segment::silero::{SileroConfig, SileroSegmenter};
 use tafrigh::segment::{FixedWindows, Segmenter};
 use tafrigh::source::{Input, YtDlp};
+use tafrigh::{ChunkOptions, ChunkRecognizer, ChunkedTranscriber, Tafrigh, TafrighBuilder};
 #[cfg(feature = "cohere")]
-use tafrigh_cohere::{
-    CohereConfig, Device, Language, MAX_BATCH_SIZE, MAX_THREADS, ModelSource, ModelVariant,
-};
+use tafrigh_cohere::{CohereConfig, Language, MAX_BATCH_SIZE, ModelSource, ModelVariant};
 use tafrigh_wit::{AudioFormat, Endpoint, WitConfig};
 use tafrigh_youtube::YoutubeCaptions;
 use usage_rs::{Event, Parser, ValidationError};
@@ -62,6 +60,8 @@ pub enum Backend {
     Cohere(Box<CohereRun>),
     #[cfg(feature = "audar")]
     Audar(Box<AudarRun>),
+    #[cfg(feature = "tinyasr")]
+    Tinyasr(Box<TinyasrRun>),
     Youtube(YoutubeCaptions),
 }
 
@@ -78,7 +78,7 @@ pub struct WitRun {
     pub wit: WitConfig,
 }
 
-/// Settings for transcribing with Cohere Transcribe Arabic.
+/// Settings for transcribing with Cohere Transcribe.
 #[cfg(feature = "cohere")]
 pub struct CohereRun {
     pub audio: Audio,
@@ -92,6 +92,13 @@ pub struct AudarRun {
     pub audar: tafrigh_audar::AudarConfig,
 }
 
+/// Settings for transcribing Arabic with TinyASR.
+#[cfg(feature = "tinyasr")]
+pub struct TinyasrRun {
+    pub audio: Audio,
+    pub tinyasr: tafrigh_tinyasr::TinyAsrConfig,
+}
+
 /// The segmenter `--vad` selects, configured. Built when the run starts, because loading
 /// the speech models takes a moment.
 pub enum SegmenterConfig {
@@ -101,12 +108,45 @@ pub enum SegmenterConfig {
 }
 
 impl SegmenterConfig {
-    pub fn build(self) -> tafrigh::Result<Arc<dyn Segmenter>> {
+    fn build(self) -> tafrigh::Result<Arc<dyn Segmenter>> {
         Ok(match self {
             Self::Silero(config) => Arc::new(SileroSegmenter::new(config)?),
             Self::FireRed(config) => Arc::new(FireRedSegmenter::new(config)?),
             Self::FixedWindows(window) => Arc::new(FixedWindows::new(window)?),
         })
+    }
+}
+
+/// An audio backend's decoding and chunking, with its programs checked and its speech detector
+/// loaded, waiting for the recognizer.
+pub struct ReadyAudio {
+    decoder: Decoder,
+    segmenter: Arc<dyn Segmenter>,
+    chunks: ChunkOptions,
+}
+
+impl Audio {
+    /// Checks ffmpeg (and yt-dlp, when given) and loads the speech detector. Run it before
+    /// loading a recognizer, so a missing program fails before any model download.
+    pub async fn ready(self, ytdlp: Option<&YtDlp>) -> anyhow::Result<ReadyAudio> {
+        check_tools(Some(&self.decoder), ytdlp).await?;
+        Ok(ReadyAudio {
+            segmenter: self.segmenter.build()?,
+            decoder: self.decoder,
+            chunks: self.chunks,
+        })
+    }
+}
+
+impl ReadyAudio {
+    /// A pipeline that transcribes with `recognizer`.
+    pub fn pipeline(
+        self,
+        recognizer: impl ChunkRecognizer + 'static,
+    ) -> tafrigh::Result<TafrighBuilder> {
+        let transcriber = ChunkedTranscriber::new(self.segmenter, recognizer, self.chunks)?
+            .with_decoder(self.decoder);
+        Ok(Tafrigh::builder(transcriber))
     }
 }
 
@@ -144,97 +184,58 @@ fn typed_options<'v>(argv: &[&'v OsStr]) -> Result<Typed, usage_rs::Error<'stati
     Ok(typed)
 }
 
+use Transcriber::{Audar, Cohere, Tinyasr, Wit, Youtube};
+
+/// Transcribers that recognize audio, and so use the audio processing options.
+const AUDIO: &[Transcriber] = &[Wit, Cohere, Audar, Tinyasr];
+
+/// Transcribers whose results carry word timings.
+const WORD_TIMINGS: &[Transcriber] = &[Wit, Tinyasr, Youtube];
+
+/// Options only some transcribers use, with the transcribers that use them. Typing one for any
+/// other transcriber is an error.
+const USED_BY: &[(&str, &[Transcriber])] = &[
+    ("--recursive", AUDIO),
+    ("--vad", AUDIO),
+    ("--max-chunk", AUDIO),
+    ("--merge", AUDIO),
+    ("--vad-threshold", AUDIO),
+    ("--min-speech-ms", AUDIO),
+    ("--min-silence-ms", AUDIO),
+    ("--speech-pad-ms", AUDIO),
+    ("--pad", AUDIO),
+    ("--pad-noise", AUDIO),
+    ("--on-chunk-error", AUDIO),
+    ("--ffmpeg", AUDIO),
+    ("--ffprobe", AUDIO),
+    ("--words", WORD_TIMINGS),
+    ("--resend-gaps", &[Wit]),
+    ("--wit-token", &[Wit]),
+    ("--wit-rps", &[Wit]),
+    ("--wit-concurrency", &[Wit]),
+    ("--wit-attempts", &[Wit]),
+    ("--wit-max-audio", &[Wit]),
+    ("--wit-endpoint", &[Wit]),
+    ("--wit-api-url", &[Wit]),
+    ("--wit-api-version", &[Wit]),
+    ("--wit-audio", &[Wit]),
+    ("--model", &[Cohere, Audar]),
+    ("--device", &[Cohere, Audar]),
+    ("--threads", &[Cohere, Audar, Tinyasr]),
+    ("--model-dir", &[Cohere, Audar, Tinyasr]),
+    ("--cohere-batch-size", &[Cohere]),
+    ("--audar-mmproj", &[Audar]),
+];
+
 /// Fails when an option typed on the command line isn't used by `transcriber`.
 fn check_backend_options(transcriber: Transcriber, typed: &Typed) -> Result<(), ValidationError> {
-    let (backend, unused): (&str, &[&'static str]) = match transcriber {
-        Transcriber::Wit => (
-            "wit",
-            &[
-                "--audar-mmproj",
-                "--model",
-                "--device",
-                "--model-dir",
-                "--cohere-batch-size",
-                "--threads",
-            ],
-        ),
-        Transcriber::Cohere => (
-            "cohere",
-            &[
-                "--audar-mmproj",
-                "--words",
-                "--resend-gaps",
-                "--wit-token",
-                "--wit-rps",
-                "--wit-concurrency",
-                "--wit-attempts",
-                "--wit-max-audio",
-                "--wit-endpoint",
-                "--wit-api-url",
-                "--wit-api-version",
-                "--wit-audio",
-            ],
-        ),
-        Transcriber::Audar => (
-            "audar",
-            &[
-                "--words",
-                "--resend-gaps",
-                "--cohere-batch-size",
-                "--wit-token",
-                "--wit-rps",
-                "--wit-concurrency",
-                "--wit-attempts",
-                "--wit-max-audio",
-                "--wit-endpoint",
-                "--wit-api-url",
-                "--wit-api-version",
-                "--wit-audio",
-            ],
-        ),
-        Transcriber::Youtube => (
-            "youtube",
-            &[
-                "--recursive",
-                "--vad",
-                "--max-chunk",
-                "--merge",
-                "--vad-threshold",
-                "--min-speech-ms",
-                "--min-silence-ms",
-                "--speech-pad-ms",
-                "--pad",
-                "--pad-noise",
-                "--resend-gaps",
-                "--on-chunk-error",
-                "--wit-token",
-                "--wit-rps",
-                "--wit-concurrency",
-                "--wit-attempts",
-                "--wit-max-audio",
-                "--wit-endpoint",
-                "--wit-api-url",
-                "--wit-api-version",
-                "--wit-audio",
-                "--ffmpeg",
-                "--ffprobe",
-                "--audar-mmproj",
-                "--model",
-                "--device",
-                "--model-dir",
-                "--cohere-batch-size",
-                "--threads",
-            ],
-        ),
-    };
-    match unused
-        .iter()
-        .find(|option| typed.contains(&option["--".len()..]))
-    {
-        Some(option) => {
-            Err(ValidationError::field(option)
-                .reason(format!("isn't used by --transcriber {backend}")))
-        }
+    match USED_BY.iter().find(|(option, users)| {
+        !users.contains(&transcriber) && typed.contains(&option["--".len()..])
+    }) {
+        Some((option, _)) => Err(ValidationError::field(option).reason(format!(
+            "isn't used by --transcriber {}",
+            transcriber.name()
+        ))),
         None => Ok(()),
     }
 }
@@ -242,6 +243,20 @@ fn check_backend_options(transcriber: Transcriber, typed: &Typed) -> Result<(), 
 impl Run {
     fn new(args: &Args, typed: &Typed) -> Result<Self, ValidationError> {
         check_backend_options(args.transcriber, typed)?;
+        if !WORD_TIMINGS.contains(&args.transcriber)
+            && let Some(format) = args
+                .output
+                .formats()?
+                .into_iter()
+                .find(|format| format.is_word_level())
+        {
+            return Err(ValidationError::field("--format")
+                .value(format.to_string())
+                .reason(format!(
+                    "needs word timings, which --transcriber {} doesn't provide",
+                    args.transcriber.name()
+                )));
+        }
         let output_mode = args.output.mode()?;
         let output = args.output.writer()?;
         let ytdlp = args
@@ -266,6 +281,14 @@ impl Run {
             Transcriber::Audar => {
                 return Err(ValidationError::field("--transcriber").value("audar").reason(
                     "this build of tafrigh doesn't include Audar; reinstall with `cargo install tafrigh-cli --features audar`",
+                ));
+            }
+            #[cfg(feature = "tinyasr")]
+            Transcriber::Tinyasr => Backend::Tinyasr(Box::new(TinyasrRun::new(args, typed)?)),
+            #[cfg(not(feature = "tinyasr"))]
+            Transcriber::Tinyasr => {
+                return Err(ValidationError::field("--transcriber").value("tinyasr").reason(
+                    "this build of tafrigh doesn't include TinyASR; reinstall with `cargo install tafrigh-cli --features tinyasr` (GPL-3.0)",
                 ));
             }
             Transcriber::Youtube => Backend::Youtube(youtube(args)?),
@@ -336,14 +359,8 @@ const COHERE_CHUNKING: Chunking = Chunking {
 
 impl Audio {
     /// Decoding, segmentation and chunking from the segmentation options, using `default`
-    /// for chunking options that weren't typed. `word_timings` says whether the recognizer
-    /// returns word timings, which resending gaps needs.
-    fn new(
-        args: &Args,
-        typed: &Typed,
-        default: Chunking,
-        word_timings: bool,
-    ) -> Result<Self, ValidationError> {
+    /// for chunking options that weren't typed.
+    fn new(args: &Args, typed: &Typed, default: Chunking) -> Result<Self, ValidationError> {
         let segmentation = &args.segmentation;
         let max_chunk = duration(
             "--max-chunk",
@@ -356,7 +373,6 @@ impl Audio {
             default.merge
         };
         let pad = duration("--pad", segmentation.pad, Zero::Disables)?;
-        let resend_gaps = duration("--resend-gaps", segmentation.resend_gaps, Zero::Disables)?;
         let threshold = segmentation
             .vad_threshold
             .unwrap_or_else(|| match segmentation.vad {
@@ -405,7 +421,7 @@ impl Audio {
             padding,
             on_error: segmentation.on_chunk_error.into(),
             max_in_flight: None,
-            resend_gaps: (word_timings && !resend_gaps.is_zero()).then_some(resend_gaps),
+            resend_gaps: None,
         };
         Ok(Self {
             decoder: args.tools.decoder(),
@@ -430,7 +446,13 @@ impl Audio {
 
 impl WitRun {
     fn new(args: &Args, typed: &Typed) -> Result<Self, ValidationError> {
-        let audio = Audio::new(args, typed, WIT_CHUNKING, true)?;
+        let mut audio = Audio::new(args, typed, WIT_CHUNKING)?;
+        let gaps = duration(
+            "--resend-gaps",
+            args.segmentation.resend_gaps,
+            Zero::Disables,
+        )?;
+        audio.chunks.resend_gaps = (!gaps.is_zero()).then_some(gaps);
         let mut wit = args.wit.config(audio.chunks.longest_request())?;
         wit.ffmpeg.clone_from(&args.tools.ffmpeg);
         wit.language.clone_from(&args.language);
@@ -442,17 +464,7 @@ impl WitRun {
 #[cfg(feature = "cohere")]
 impl CohereRun {
     fn new(args: &Args, typed: &Typed) -> Result<Self, ValidationError> {
-        if let Some(format) = args
-            .output
-            .formats()?
-            .into_iter()
-            .find(|f| f.is_word_level())
-        {
-            return Err(ValidationError::field("--format")
-                .value(format.to_string())
-                .reason("needs word timings, which --transcriber cohere doesn't provide"));
-        }
-        let audio = Audio::new(args, typed, COHERE_CHUNKING, false)?;
+        let audio = Audio::new(args, typed, COHERE_CHUNKING)?;
         audio.check_limit(tafrigh_cohere::MAX_AUDIO_DURATION, "Cohere")?;
         let language = match args.language.as_deref() {
             None => Language::default(),
@@ -470,36 +482,22 @@ impl CohereRun {
                 .value(size.to_string())
                 .reason(format!("must be between 1 and {MAX_BATCH_SIZE}")));
         }
-        let max_threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_THREADS);
-        if let Some(threads) = models.threads
-            && threads > max_threads
-        {
-            return Err(ValidationError::field("--threads")
-                .value(threads.to_string())
-                .reason(format!(
-                    "must be 0 (automatic) or at most {max_threads}, limited by available CPU parallelism and the native limit"
-                )));
-        }
-        let device: Device = models.device.parse().map_err(|_| {
-            ValidationError::field("--device")
-                .value(&models.device)
-                .reason("expected auto, cpu, gpu or gpu:N")
-        })?;
-        let selection = models.model.as_deref().unwrap_or("q8_0");
-        let model = ModelSource::from(selection);
-        if let ModelSource::Local(path) = &model
-            && !path.is_file()
-        {
-            let variants: Vec<&str> = ModelVariant::ALL.iter().map(|v| v.name()).collect();
-            return Err(ValidationError::field("--model")
-                .value(selection)
-                .reason(format!(
-                    "expected a variant ({}) or an existing .gguf file",
-                    variants.join(", ")
-                )));
-        }
+        let threads = local_threads(models)?;
+        let device = device(models)?;
+        let model = match models.model.as_deref() {
+            None => ModelSource::default(),
+            Some(name) => match name.parse::<ModelVariant>() {
+                Ok(variant) => ModelSource::Variant(variant),
+                Err(_) => ModelSource::Local(gguf_file(
+                    "--model",
+                    Path::new(name),
+                    &format!(
+                        "expected a variant ({}) or an existing .gguf file",
+                        ModelVariant::ALL.map(ModelVariant::name).join(", ")
+                    ),
+                )?),
+            },
+        };
         let mut cohere = CohereConfig::new(model);
         cohere.model_dir.clone_from(&models.model_dir);
         cohere.language = language;
@@ -507,107 +505,150 @@ impl CohereRun {
         if let Some(size) = models.cohere_batch_size {
             cohere.batch_size = size;
         }
-        if let Some(threads) = models.threads {
-            cohere.threads = threads;
-        }
+        cohere.threads = threads;
         Ok(Self { audio, cohere })
     }
 }
 
+/// TinyASR cuts recordings into pieces of at most 20 s itself, so 20 s chunks lose no context;
+/// this is also the setting its accuracy was measured with.
+#[cfg(feature = "tinyasr")]
+const TINYASR_CHUNKING: Chunking = Chunking {
+    max_chunk: 20.0,
+    merge: true,
+};
+
+#[cfg(feature = "tinyasr")]
+impl TinyasrRun {
+    fn new(args: &Args, typed: &Typed) -> Result<Self, ValidationError> {
+        arabic_only(args)?;
+        let audio = Audio::new(args, typed, TINYASR_CHUNKING)?;
+        let tinyasr = tafrigh_tinyasr::TinyAsrConfig {
+            model_dir: args.models.model_dir.clone(),
+            threads: local_threads(&args.models)?,
+        };
+        Ok(Self { audio, tinyasr })
+    }
+}
+
+/// Audar accepts 30 s of audio, so 29 s chunks leave room for the default 0.5 s padding.
+#[cfg(feature = "audar")]
+const AUDAR_CHUNKING: Chunking = Chunking {
+    max_chunk: 29.0,
+    merge: true,
+};
+
 #[cfg(feature = "audar")]
 impl AudarRun {
     fn new(args: &Args, typed: &Typed) -> Result<Self, ValidationError> {
-        use tafrigh_audar::{AudarConfig, Device, MAX_THREADS, ModelSource, ModelVariant};
+        use tafrigh_audar::{AudarConfig, ModelSource, ModelVariant};
 
-        if let Some(format) = args
-            .output
-            .formats()?
-            .into_iter()
-            .find(|format| format.is_word_level())
-        {
-            return Err(ValidationError::field("--format")
-                .value(format.to_string())
-                .reason("needs word timings, which --transcriber audar doesn't provide"));
-        }
-        if let Some(language) = &args.language
-            && language != "ar"
-        {
-            return Err(ValidationError::field("--language")
-                .value(language)
-                .reason("expected ar with --transcriber audar"));
-        }
-        let audio = Audio::new(
-            args,
-            typed,
-            Chunking {
-                max_chunk: 29.0,
-                merge: true,
-            },
-            false,
-        )?;
+        arabic_only(args)?;
+        let audio = Audio::new(args, typed, AUDAR_CHUNKING)?;
         audio.check_limit(tafrigh_audar::MAX_AUDIO_DURATION, "Audar")?;
         let models = &args.models;
-        let selection = models.model.as_deref().unwrap_or("turbo-q8_0");
-        let model = if let Ok(variant) = selection.parse::<ModelVariant>() {
-            if models.audar_mmproj.is_some() {
-                return Err(ValidationError::field("--audar-mmproj")
-                        .reason("is only used with a local --model decoder; variants select their matching encoder"));
+        let variant = match models.model.as_deref() {
+            None => Ok(ModelVariant::default()),
+            Some(name) => name.parse::<ModelVariant>().map_err(|_| name),
+        };
+        let model = match variant {
+            Ok(variant) => {
+                if models.audar_mmproj.is_some() {
+                    return Err(ValidationError::field("--audar-mmproj").reason(
+                        "is only used with a local --model decoder; variants select their matching encoder",
+                    ));
+                }
+                ModelSource::Variant(variant)
             }
-            ModelSource::Variant(variant)
-        } else {
-            let decoder = Path::new(selection);
-            if !decoder.is_file()
-                || decoder
-                    .extension()
-                    .is_none_or(|extension| extension != "gguf")
-            {
-                return Err(ValidationError::field("--model")
-                    .value(selection)
-                    .reason(format!(
+            Err(decoder) => {
+                let decoder = gguf_file(
+                    "--model",
+                    Path::new(decoder),
+                    &format!(
                         "expected a variant ({}) or an existing .gguf file",
                         ModelVariant::ALL.map(ModelVariant::name).join(", ")
-                    )));
-            }
-            let mmproj = models.audar_mmproj.clone().ok_or_else(|| {
-                ValidationError::field("--audar-mmproj")
-                    .reason("is required with a local Audar decoder")
-            })?;
-            if !mmproj.is_file()
-                || mmproj
-                    .extension()
-                    .is_none_or(|extension| extension != "gguf")
-            {
-                return Err(ValidationError::field("--audar-mmproj")
-                    .value(mmproj.display().to_string())
-                    .reason("expected an existing BF16 mmproj .gguf file matching the decoder"));
-            }
-            ModelSource::Local {
-                decoder: decoder.to_owned(),
-                mmproj,
+                    ),
+                )?;
+                let mmproj = models.audar_mmproj.as_deref().ok_or_else(|| {
+                    ValidationError::field("--audar-mmproj")
+                        .reason("is required with a local Audar decoder")
+                })?;
+                let mmproj = gguf_file(
+                    "--audar-mmproj",
+                    mmproj,
+                    "expected an existing BF16 mmproj .gguf file matching the decoder",
+                )?;
+                ModelSource::Local { decoder, mmproj }
             }
         };
-        let device: Device = models.device.parse().map_err(|_| {
-            ValidationError::field("--device")
-                .value(&models.device)
-                .reason("expected auto, cpu, gpu or gpu:N with Audar")
-        })?;
-        let max_threads = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(MAX_THREADS);
-        let threads = models.threads.unwrap_or(0);
-        if threads > max_threads {
-            return Err(ValidationError::field("--threads").value(threads.to_string()).reason(format!(
-                "must be 0 (automatic) or at most {max_threads}, limited by available CPU parallelism and the native limit"
-            )));
-        }
         let audar = AudarConfig {
             model,
             model_dir: models.model_dir.clone(),
-            device,
-            threads,
+            device: device(models)?,
+            threads: local_threads(models)?,
         };
         Ok(Self { audio, audar })
     }
+}
+
+/// `path` given to `flag`, when it names an existing `.gguf` file; otherwise fails with `reason`.
+#[cfg(any(feature = "cohere", feature = "audar"))]
+fn gguf_file(
+    flag: &'static str,
+    path: &Path,
+    reason: &str,
+) -> Result<std::path::PathBuf, ValidationError> {
+    if path.is_file()
+        && path
+            .extension()
+            .is_some_and(|extension| extension == "gguf")
+    {
+        Ok(path.to_owned())
+    } else {
+        Err(ValidationError::field(flag)
+            .value(path.display().to_string())
+            .reason(reason))
+    }
+}
+
+/// Fails unless `--language` is omitted or `ar`, for transcribers that only recognize Arabic.
+#[cfg(any(feature = "audar", feature = "tinyasr"))]
+fn arabic_only(args: &Args) -> Result<(), ValidationError> {
+    match &args.language {
+        Some(language) if language != "ar" => Err(ValidationError::field("--language")
+            .value(language)
+            .reason(format!(
+                "expected ar with --transcriber {}",
+                args.transcriber.name()
+            ))),
+        _ => Ok(()),
+    }
+}
+
+/// `--device` for the GGUF transcribers.
+#[cfg(any(feature = "cohere", feature = "audar"))]
+fn device(models: &cli::Models) -> Result<tafrigh::models::Device, ValidationError> {
+    models.device.parse().map_err(|_| {
+        ValidationError::field("--device")
+            .value(&models.device)
+            .reason("expected auto, cpu, gpu or gpu:N")
+    })
+}
+
+/// `--threads` for the local transcribers: 0 (automatic) up to this machine's CPU parallelism
+/// and the native runtime's limit.
+#[cfg(any(feature = "cohere", feature = "audar", feature = "tinyasr"))]
+fn local_threads(models: &cli::Models) -> Result<usize, ValidationError> {
+    let max_threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(tafrigh::models::MAX_THREADS);
+    let threads = models.threads.unwrap_or(0);
+    if threads > max_threads {
+        return Err(ValidationError::field("--threads").value(threads.to_string()).reason(format!(
+            "must be 0 (automatic) or at most {max_threads}, limited by available CPU parallelism and the native limit"
+        )));
+    }
+    Ok(threads)
 }
 
 /// Whether zero is a valid value for a duration option.
@@ -893,6 +934,8 @@ mod tests {
             super::Backend::Cohere(cohere) => cohere.audio,
             #[cfg(feature = "audar")]
             super::Backend::Audar(audar) => audar.audio,
+            #[cfg(feature = "tinyasr")]
+            super::Backend::Tinyasr(tinyasr) => tinyasr.audio,
             super::Backend::Youtube(_) => panic!("expected an audio backend"),
         };
         (audio.chunks.max_chunk, audio.chunks.merge)
@@ -917,6 +960,31 @@ mod tests {
             chunking(&[&cohere[..], &["--no-merge", "--max-chunk", "15"]].concat()),
             (Duration::from_secs(15), false)
         );
+    }
+
+    #[cfg(feature = "tinyasr")]
+    #[test]
+    fn tinyasr_merges_speech_up_to_20_seconds_without_gap_resends() {
+        let tinyasr = ["x.mp3", "--transcriber", "tinyasr"];
+        assert_eq!(chunking(&tinyasr), (Duration::from_secs(20), true));
+        let argv: Vec<_> = [
+            "tafrigh",
+            "x.mp3",
+            "--transcriber",
+            "tinyasr",
+            "--threads",
+            "1",
+        ]
+        .map(std::ffi::OsStr::new)
+        .to_vec();
+        let Ok(super::Plan::Transcribe(run)) = super::Plan::parse_from(&argv) else {
+            panic!("expected a transcription run");
+        };
+        let super::Backend::Tinyasr(run) = run.backend else {
+            panic!("expected TinyASR");
+        };
+        assert_eq!(run.audio.chunks.resend_gaps, None);
+        assert_eq!(run.tinyasr.threads, 1);
     }
 
     #[cfg(feature = "cohere")]

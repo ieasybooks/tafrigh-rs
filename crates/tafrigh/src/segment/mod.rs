@@ -50,12 +50,6 @@ impl<T: Segmenter + ?Sized> Segmenter for Arc<T> {
     }
 }
 
-impl<T: Segmenter + ?Sized> Segmenter for Box<T> {
-    fn begin(&self) -> Result<Box<dyn SegmentationSession>> {
-        (**self).begin()
-    }
-}
-
 /// Incremental segmentation of one recording.
 ///
 /// Spans are emitted in order, never overlap, and are final once emitted.

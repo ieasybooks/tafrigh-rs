@@ -1,58 +1,8 @@
-use std::fmt;
 use std::path::PathBuf;
-use std::str::FromStr;
+
+use tafrigh::models::{Device, MAX_THREADS};
 
 use crate::{AudarError, ModelSource};
-
-/// Native ggml thread-mask capacity.
-pub const MAX_THREADS: usize = 512;
-
-/// Where the decoder and audio encoder run.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Device {
-    /// Try the first GPU and retry on CPU if loading fails or no GPU is available.
-    #[default]
-    Auto,
-    /// Require CPU execution.
-    Cpu,
-    /// Require the first visible GPU; never fall back to CPU.
-    Gpu,
-    /// Require the zero-based Nth GPU for both decoder and audio encoder.
-    GpuIndex(usize),
-}
-
-impl fmt::Display for Device {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::Cpu => f.write_str("cpu"),
-            Self::Gpu => f.write_str("gpu"),
-            Self::GpuIndex(index) => write!(f, "gpu:{index}"),
-        }
-    }
-}
-
-impl FromStr for Device {
-    type Err = AudarError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "cpu" => Ok(Self::Cpu),
-            "gpu" => Ok(Self::Gpu),
-            _ => value
-                .strip_prefix("gpu:")
-                .filter(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|index| index.parse().ok())
-                .map(Self::GpuIndex)
-                .ok_or_else(|| {
-                    AudarError::Config(format!(
-                        "invalid Audar device {value:?}; expected auto, cpu, gpu or gpu:N"
-                    ))
-                }),
-        }
-    }
-}
 
 /// Settings for [`crate::AudarRecognizer`].
 #[derive(Debug, Clone, Default)]
@@ -110,18 +60,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validates_devices_threads_and_both_local_files() {
-        for device in ["auto", "cpu", "gpu", "gpu:0", "gpu:12"] {
-            let config = AudarConfig {
-                device: device.parse().unwrap(),
-                ..Default::default()
-            };
-            assert_eq!(config.device.to_string(), device);
-            config.validate().unwrap();
-        }
-        for value in ["cuda", "gpu:", "gpu:-1", "gpu:+1", "gpu:one"] {
-            assert!(value.parse::<Device>().is_err());
-        }
+    fn validates_threads_and_both_local_files() {
         let mut config = AudarConfig::local("decoder.gguf", "mmproj.gguf");
         for threads in [0, 1, MAX_THREADS] {
             config.threads = threads;

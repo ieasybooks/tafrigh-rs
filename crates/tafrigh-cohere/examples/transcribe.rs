@@ -26,7 +26,6 @@ async fn main() -> Result<()> {
     );
     let mut config = CohereConfig::new(model);
     let mut options = ChunkOptions {
-        resend_gaps: None,
         ..ChunkOptions::default()
     };
     let mut inputs = Vec::new();

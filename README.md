@@ -1,6 +1,6 @@
 # tafrigh
 
-Transcribe audio and video with [Wit.ai](https://wit.ai) or, on your own machine, with [Cohere Transcribe Arabic](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026) or [Audar-ASR V1](https://github.com/AudarAI/Audar-ASR-V1). Or retrieve existing YouTube captions. A Rust rewrite of [tafrigh](https://github.com/ieasybooks/tafrigh).
+Transcribe audio and video with [Wit.ai](https://wit.ai) or, on your own machine, with [Cohere Transcribe](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (Arabic 07-2026 or 2.0), [Audar-ASR V1](https://github.com/AudarAI/Audar-ASR-V1) or [TinyASR](https://github.com/dkaraush/tinyasr). Or retrieve existing YouTube captions. A Rust rewrite of [tafrigh](https://github.com/ieasybooks/tafrigh).
 
 Works with files, folders, and URLs supported by yt-dlp. Writes txt, srt, vtt, csv, tsv, and json, with optional word-level timings.
 
@@ -25,7 +25,7 @@ From this checkout, `mise install ffmpeg yt-dlp` installs the latest stable ffmp
 
 ## Usage
 
-Choose `--transcriber wit`, `cohere`, `audar` or `youtube` explicitly for each run. Backends never switch automatically.
+Choose `--transcriber wit`, `cohere`, `audar`, `tinyasr` or `youtube` explicitly for each run. Backends never switch automatically.
 
 For Wit, create an app on [wit.ai](https://wit.ai) in the language you want to transcribe, then copy its **Client Access Token** from the app's settings. You can supply multiple tokens from apps using the same language to increase throughput.
 
@@ -37,14 +37,14 @@ tafrigh lectures/ --transcriber wit -r -o transcripts -f srt,txt
 tafrigh "https://www.youtube.com/playlist?list=…" --transcriber wit --skip-existing
 ```
 
-Cohere Transcribe Arabic runs on your machine, on its GPU when there is one. The first run downloads the model: 2.4 GB for the default `q8_0`, or 1.6 GB for the smallest, `q4_k_m`.
+Cohere Transcribe runs on your machine, on its GPU when there is one. The default model is Cohere Transcribe Arabic 07-2026; `v2-` variants such as `v2-q8_0` select Cohere Transcribe 2.0, which was more accurate in tafrigh's Arabic tests. The first run downloads the model: 2.4 GB for the default `q8_0`, 2.35 GB for `v2-q8_0`, or 1.4 GB for the smallest, `v2-q4_k_m`.
 
 ```sh
 tafrigh lecture.mp3 --transcriber cohere
-tafrigh lectures/ --transcriber cohere --model q4_k_m -r -o transcripts -f srt,txt
+tafrigh lectures/ --transcriber cohere --model v2-q8_0 -r -o transcripts -f srt,txt
 ```
 
-Cohere merges speech into chunks of up to 30 s and gives one subtitle cue per chunk, without word timings. See the [Cohere guide](docs/guide.md#cohere-transcribe-arabic) for variants, devices and speed.
+Cohere merges speech into chunks of up to 30 s and gives one subtitle cue per chunk, without word timings. See the [Cohere guide](docs/guide.md#cohere-transcribe) for variants, devices and speed.
 
 Audar-ASR V1 is an Arabic backend with Turbo and Flash models, included in release archives. To build from source, use `cargo install tafrigh-cli --locked --features audar` (CMake, a C++ compiler and libclang required), or `--features audar,cuda` for NVIDIA GPUs. The default Turbo Q8_0 downloads a 2.17 GB decoder and its required 0.64 GB BF16 audio encoder.
 
@@ -54,6 +54,12 @@ tafrigh lecture.mp3 --transcriber audar --model flash-q8_0
 ```
 
 Audar merges up to 29 seconds of speech per cue and has no word timings. See the [Audar guide](docs/guide.md#audar-asr-v1) for accuracy, speed, local model pairs and model license limits.
+
+TinyASR recognizes Arabic on the CPU, with word timings, using a 31 MB model. TinyASR is GPL-3.0, so release archives don't include it; build it with `cargo install tafrigh-cli --locked --features tinyasr`, and note that such a build is GPL as well. See the [TinyASR guide](docs/guide.md#tinyasr).
+
+```sh
+tafrigh lecture.mp3 --transcriber tinyasr -f srt --words
+```
 
 For existing YouTube captions, select one subtitle language. This requires yt-dlp, with no Wit tokens or ffmpeg:
 
@@ -88,14 +94,14 @@ for segment in &segments {
 }
 ```
 
-`tafrigh-cohere` and `tafrigh-youtube` provide the other backends, and `tafrigh::Tafrigh::builder` turns files, folders and URLs into transcript files. See the [library guide](https://github.com/ieasybooks/tafrigh-rs/blob/main/docs/guide.md#using-it-as-a-library) and the [API documentation](https://docs.rs/tafrigh).
+`tafrigh-cohere`, `tafrigh-audar`, `tafrigh-tinyasr` and `tafrigh-youtube` provide the other backends, and `tafrigh::Tafrigh::builder` turns files, folders and URLs into transcript files. See the [library guide](https://github.com/ieasybooks/tafrigh-rs/blob/main/docs/guide.md#using-it-as-a-library) and the [API documentation](https://docs.rs/tafrigh).
 
 ## Documentation
 
 - [User guide](https://github.com/ieasybooks/tafrigh-rs/blob/main/docs/guide.md): output layouts, reusable options, benchmarks, and library examples.
 - [CLI reference](docs/cli.md): every option and exit code. Also available through `tafrigh --help`.
 - [Man page](docs/tafrigh.1): included in release archives.
-- API documentation: [`tafrigh`](https://docs.rs/tafrigh), [`tafrigh-wit`](https://docs.rs/tafrigh-wit), [`tafrigh-cohere`](https://docs.rs/tafrigh-cohere) and [`tafrigh-youtube`](https://docs.rs/tafrigh-youtube).
+- API documentation: [`tafrigh`](https://docs.rs/tafrigh), [`tafrigh-wit`](https://docs.rs/tafrigh-wit), [`tafrigh-cohere`](https://docs.rs/tafrigh-cohere), [`tafrigh-audar`](https://docs.rs/tafrigh-audar), [`tafrigh-tinyasr`](https://docs.rs/tafrigh-tinyasr) and [`tafrigh-youtube`](https://docs.rs/tafrigh-youtube).
 
 Install shell completions, then follow any printed setup instructions (replace `zsh` with your shell):
 
@@ -123,3 +129,5 @@ See [AGENTS.md](https://github.com/ieasybooks/tafrigh-rs/blob/main/AGENTS.md) fo
 MIT. The bundled Silero model is also MIT; the bundled FireRedVAD model and normalization statistics are Apache-2.0 ([sources and licenses](crates/tafrigh/assets/NOTICE.firered-vad.md)). Cohere builds include a pinned transcribe.cpp source bundle with local CUDA fixes and ggml, both MIT ([third-party notices](crates/tafrigh-cohere/THIRD-PARTY-LICENSES.md)). The bundled llama.cpp runtime is MIT and its Rust bindings are MIT OR Apache-2.0 ([notices](crates/tafrigh-llama/THIRD-PARTY-LICENSES.md)). The Cohere weights are Apache-2.0 and are downloaded, not bundled.
 
 Audar model weights are downloaded separately: Turbo uses the AudarAI Community License v1.0 and Flash the AudarAI Open License v1.0. See the [Audar license notes](crates/tafrigh-audar/THIRD-PARTY-LICENSES.md) and [native runtime notices](crates/tafrigh-llama/THIRD-PARTY-LICENSES.md).
+
+The optional `tafrigh-tinyasr` and `tafrigh-tinyasr-runtime` crates, and the TinyASR models they download, are GPL-3.0-or-later. Release archives don't include them; a build with the `tinyasr` feature is GPL-3.0-or-later as a whole.
