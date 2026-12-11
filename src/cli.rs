@@ -9,6 +9,14 @@ use std::path::PathBuf;
 use tafrigh::output::BuiltinFormat;
 use usage_rs::ValueEnum;
 
+/// This build's license, as reported by `tafrigh spec`. TinyASR is GPL-3.0-or-later, so a build
+/// that includes it is too.
+const LICENSE: &str = if cfg!(feature = "tinyasr") {
+    "GPL-3.0-or-later"
+} else {
+    env!("CARGO_PKG_LICENSE")
+};
+
 /// Tool requirements and reusable argument-file syntax.
 const HELP_FOOTER: &str = "\
 Wit requires ffmpeg and Wit tokens. Cohere, Audar and TinyASR require ffmpeg and download their models on first use.
@@ -27,7 +35,7 @@ Boolean transcription flags accept a --no- prefix, such as --no-merge, to overri
     bin = "tafrigh",
     version,
     repository = env!("CARGO_PKG_REPOSITORY"),
-    license = env!("CARGO_PKG_LICENSE"),
+    license = LICENSE,
     completion,
     default_subcommand = "transcribe",
     default_subcommand_flags,
