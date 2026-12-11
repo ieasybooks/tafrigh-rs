@@ -6,8 +6,8 @@ use tafrigh::audio::AudioChunk;
 use tafrigh::{BoxError, ChunkRecognizer, Recognition, Utterance, Word};
 use tokio::sync::Semaphore;
 
-use crate::TinyAsrError;
 use crate::model::{DownloadProgress, fetch};
+use crate::{MAX_THREADS, TinyAsrError};
 
 /// The model's language, and the only one tafrigh uses it for.
 const LANGUAGE: &str = "ar";
@@ -17,8 +17,8 @@ const LANGUAGE: &str = "ar";
 pub struct TinyAsrConfig {
     /// Override the platform's `tafrigh/models` cache directory.
     pub model_dir: Option<PathBuf>,
-    /// Chunks recognized at once, each on one CPU thread. 0, the default, uses the available
-    /// CPU parallelism.
+    /// Chunks recognized at once, each on one CPU thread, at most [`MAX_THREADS`]. 0, the
+    /// default, uses the available CPU parallelism.
     pub threads: usize,
 }
 
@@ -50,6 +50,11 @@ impl TinyAsrRecognizer {
         config: TinyAsrConfig,
         progress: impl Fn(DownloadProgress) + Send + Sync,
     ) -> Result<Self, TinyAsrError> {
+        if config.threads > MAX_THREADS {
+            return Err(TinyAsrError::Config(format!(
+                "threads must not exceed {MAX_THREADS}"
+            )));
+        }
         let bytes = fetch(config.model_dir.as_deref(), &progress).await?;
         let models = tokio::task::spawn_blocking(move || {
             tinyasr::Models::load(tinyasr::Files {
@@ -60,7 +65,9 @@ impl TinyAsrRecognizer {
         .await?
         .map_err(TinyAsrError::Load)?;
         let threads = match config.threads {
-            0 => std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+            0 => std::thread::available_parallelism()
+                .map_or(1, std::num::NonZero::get)
+                .min(MAX_THREADS),
             threads => threads,
         };
         Ok(Self {
@@ -137,6 +144,23 @@ mod tests {
             end,
             join,
         }
+    }
+
+    #[test]
+    fn too_many_threads_fail_before_any_download() {
+        let missing = std::env::temp_dir().join("tafrigh-tinyasr-no-such-model-dir");
+        let config = TinyAsrConfig {
+            model_dir: Some(missing.clone()),
+            threads: MAX_THREADS + 1,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(TinyAsrRecognizer::load(config))
+            .unwrap_err();
+        assert!(matches!(error, TinyAsrError::Config(_)), "{error}");
+        assert!(!missing.exists());
     }
 
     #[test]

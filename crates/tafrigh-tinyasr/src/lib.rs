@@ -29,3 +29,4 @@ mod recognizer;
 pub use error::TinyAsrError;
 pub use model::{DownloadProgress, MODEL_REVISION};
 pub use recognizer::{TinyAsrConfig, TinyAsrRecognizer};
+pub use tafrigh::models::MAX_THREADS;
