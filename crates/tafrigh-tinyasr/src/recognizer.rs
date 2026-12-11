@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tafrigh::audio::AudioChunk;
 use tafrigh::{BoxError, ChunkRecognizer, Recognition, Utterance, Word};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::model::{DownloadProgress, fetch};
 use crate::{MAX_THREADS, TinyAsrError};
@@ -87,21 +87,34 @@ impl TinyAsrRecognizer {
 impl ChunkRecognizer for TinyAsrRecognizer {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         // Holding a permit before converting bounds the float copies to the chunks running.
-        let _permit = self.permits.acquire().await?;
+        let permit = Arc::clone(&self.permits).acquire_owned().await?;
         let pcm = chunk.pcm_f32();
         let models = Arc::clone(&self.models);
-        let pieces = tokio::task::spawn_blocking(move || {
+        let pieces = run_holding(permit, move || {
             tinyasr::Transcription::new(&models, &pcm, &[LANGUAGE], tinyasr::DEFAULT_BEAM)
                 .collect::<Vec<_>>()
         })
-        .await
-        .map_err(TinyAsrError::Task)?;
+        .await?;
         Ok(recognition(pieces))
     }
 
     fn max_in_flight(&self) -> usize {
         self.threads
     }
+}
+
+/// Runs `work` on a blocking thread that keeps `permit` until `work` returns. Tokio can't stop a
+/// started blocking task, so a caller that stops waiting must not free its permit early.
+async fn run_holding<T: Send + 'static>(
+    permit: OwnedSemaphorePermit,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, TinyAsrError> {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(TinyAsrError::Task)
 }
 
 /// One utterance per decoded piece, with TinyASR's word times (seconds from the start of the
@@ -161,6 +174,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, TinyAsrError::Config(_)), "{error}");
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_cancelled_call_keeps_its_permit_until_its_work_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let permits = Arc::new(Semaphore::new(1));
+            let (started, has_started) = tokio::sync::oneshot::channel();
+            let (finish, finishing) = std::sync::mpsc::channel::<()>();
+            let permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+            let caller = tokio::spawn(run_holding(permit, move || {
+                started.send(()).unwrap();
+                finishing.recv().unwrap();
+            }));
+            has_started.await.unwrap();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+            assert!(permits.try_acquire().is_err(), "the work is still running");
+            finish.send(()).unwrap();
+            drop(permits.acquire().await.unwrap());
+        });
     }
 
     #[test]
