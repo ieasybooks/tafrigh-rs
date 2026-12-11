@@ -17,9 +17,10 @@ const SAMPLE_NANOS: u64 = 1_000_000_000 / SAMPLE_RATE as u64;
 /// The longest supported audio per call, padding included: 30 s plus 0.5 s on each side.
 /// Longer input can silently lose text even below transcribe.cpp's encoder capacity.
 pub const MAX_AUDIO_DURATION: Duration = Duration::from_secs(31);
-/// The fewest samples the model accepts: its mel frontend needs two frames, one per 160-sample
-/// hop plus the centered one. A shorter chunk lasts under 10 ms, too short for any speech.
-const MIN_SAMPLES: usize = 160;
+/// The fewest samples both models handle: two 160-sample hops (20 ms). Per-feature mel
+/// normalization divides by the valid frame count minus one, so V2 rejects shorter audio and V1
+/// can divide by zero. A shorter chunk is too short for any speech.
+const MIN_SAMPLES: usize = 320;
 static BACKENDS: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// A loaded Cohere model. Clones share the same bounded inference queue and native session.
