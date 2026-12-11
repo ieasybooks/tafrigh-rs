@@ -26,7 +26,7 @@ fn main() {
     cuda_libraries(&output);
 }
 
-// The upstream 0.4.1 static link manifest omits CUDA's toolkit dependencies.
+// The upstream static link manifest omits CUDA's toolkit dependencies (still so in 0.6.0).
 // Keep discovery with the crate that owns the native link, including driver stubs
 // on build hosts without a GPU. Stub paths are never added to runtime search paths.
 fn cuda_libraries(output: &std::path::Path) {

@@ -4,8 +4,10 @@
 use base64::Engine;
 use serde_json::Value;
 
-use super::timestamps::speech_timestamps;
+use super::timestamps::{StreamingTimestamps, speech_timestamps};
 use super::*;
+use crate::segment::SpeechSpan;
+use crate::segment::vad::Probabilities;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 

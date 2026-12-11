@@ -10,7 +10,7 @@ use crate::{AudarConfig, AudarError, DownloadProgress, MAX_THREADS, runtime};
 
 /// Audio encoder window, including any silence added around the source chunk.
 pub const MAX_AUDIO_DURATION: Duration = Duration::from_secs(30);
-const MAX_SAMPLES: usize = 30 * SAMPLE_RATE as usize;
+const MAX_SAMPLES: usize = MAX_AUDIO_DURATION.as_secs() as usize * SAMPLE_RATE as usize;
 // The frontend needs at least two 10 ms frames, including its centered frame.
 const MIN_SAMPLES: usize = 160;
 const REQUESTS: usize = 2;
@@ -18,7 +18,6 @@ const REQUESTS: usize = 2;
 /// A loaded Audar decoder and audio encoder. Clones share one inference worker and queue.
 #[derive(Debug, Clone)]
 pub struct AudarRecognizer {
-    config: AudarConfig,
     backend: String,
     device_name: String,
     threads: usize,
@@ -90,17 +89,11 @@ impl AudarRecognizer {
         });
         let loaded = loaded.await.map_err(|_| AudarError::WorkerStopped)??;
         Ok(Self {
-            config,
             backend: loaded.backend,
             device_name: loaded.device_name,
             threads,
             queue,
         })
-    }
-
-    /// Settings used to load the model.
-    pub fn config(&self) -> &AudarConfig {
-        &self.config
     }
 
     /// Actual native backend, such as CPU, CUDA0 or Metal.
@@ -127,9 +120,9 @@ impl AudarRecognizer {
 impl ChunkRecognizer for AudarRecognizer {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         if chunk.samples.len() > MAX_SAMPLES {
-            return Err(Box::new(AudarError::Config(
-                "audio including padding exceeds the Audar limit of 30s".into(),
-            )));
+            return Err(Box::new(AudarError::Config(format!(
+                "audio including padding exceeds the Audar limit of {MAX_AUDIO_DURATION:?}"
+            ))));
         }
         if chunk.samples.len() < MIN_SAMPLES {
             return Ok(Recognition::default());
@@ -146,7 +139,7 @@ impl ChunkRecognizer for AudarRecognizer {
             .map_err(|_| AudarError::WorkerStopped)?;
         let (reply, mut result) = oneshot::channel();
         permit.send(Request {
-            pcm: pcm_f32(&chunk.samples),
+            pcm: pcm_f32(chunk),
             chunk: (chunk.index, chunk.start, chunk.end),
             reply,
             _capacity: capacity,
@@ -172,13 +165,10 @@ impl ChunkRecognizer for AudarRecognizer {
     }
 }
 
-fn pcm_f32(samples: &[i16]) -> Vec<f32> {
+fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
     #[cfg(test)]
     tests::converting_pcm();
-    samples
-        .iter()
-        .map(|&sample| f32::from(sample) / 32768.0)
-        .collect()
+    chunk.pcm_f32()
 }
 
 #[cfg(test)]
@@ -207,7 +197,6 @@ mod tests {
     fn fake_recognizer() -> (AudarRecognizer, mpsc::Receiver<Request>) {
         let (requests, receiver) = mpsc::channel(1);
         let recognizer = AudarRecognizer {
-            config: AudarConfig::local("fake.gguf", "mmproj.gguf"),
             backend: "fake".into(),
             device_name: "fake".into(),
             threads: 1,
@@ -264,7 +253,6 @@ mod tests {
         let window = Duration::from_secs(29);
         let mut options = tafrigh::ChunkOptions {
             max_chunk: window,
-            resend_gaps: None,
             ..tafrigh::ChunkOptions::default()
         };
         assert!(
@@ -336,7 +324,6 @@ mod tests {
             max_chunk: Duration::from_secs(30),
             merge: true,
             padding: None,
-            resend_gaps: None,
             ..ChunkOptions::default()
         };
         let windows = FixedWindows::new(Duration::from_secs(30)).unwrap();
@@ -500,7 +487,6 @@ mod tests {
                 max_chunk: Duration::from_secs(1),
                 merge: false,
                 padding: None,
-                resend_gaps: None,
                 ..Default::default()
             },
         )
@@ -569,13 +555,5 @@ mod tests {
         );
         assert_eq!(PCM_CONVERSIONS.get(), 3);
         assert!(receiver.try_recv().is_ok());
-    }
-
-    #[test]
-    fn converts_pcm_without_clipping_or_offset() {
-        assert_eq!(
-            pcm_f32(&[i16::MIN, 0, 16384, i16::MAX]),
-            [-1.0, 0.0, 0.5, 32767.0 / 32768.0]
-        );
     }
 }

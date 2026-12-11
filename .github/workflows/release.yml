@@ -93,13 +93,14 @@ jobs:
         env:
           CUDA: ${{ matrix.cuda }}
         run: |
-          # Only the compiler and the libraries ggml links, from NVIDIA's apt repository.
+          # Only the compiler, the libraries ggml links and the NVML header it compiles against,
+          # from NVIDIA's apt repository.
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -q
           version=$(echo "$CUDA" | tr . -)
           sudo apt-get install -y -q --no-install-recommends \
-            "cuda-nvcc-$version" "cuda-cudart-dev-$version" "libcublas-dev-$version"
+            "cuda-nvcc-$version" "cuda-cudart-dev-$version" "libcublas-dev-$version" "cuda-nvml-dev-$version"
           echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
           echo "CUDA_PATH=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2

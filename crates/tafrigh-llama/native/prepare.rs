@@ -70,10 +70,13 @@ pub fn source(native: &Path, destination: &Path) -> Result<Sources> {
         tar::Archive::new(GzDecoder::new(archive.as_slice())).unpack(destination)?;
     }
     for (path, patch) in patches {
-        let target = destination.join(path);
+        let target = destination.join(&path);
         let original = fs::read_to_string(&target)?;
         let patch = diffy::Patch::from_str(&patch)?;
-        fs::write(&target, diffy::apply(&original, &patch)?)?;
+        let patched = diffy::apply(&original, &patch).map_err(|error| {
+            io::Error::other(format!("native patch for {path} failed: {error}"))
+        })?;
+        fs::write(&target, patched)?;
     }
     adapt_bindings(&sources.safe.join("src"))?;
     let root = sources.safe.join("src/lib.rs");

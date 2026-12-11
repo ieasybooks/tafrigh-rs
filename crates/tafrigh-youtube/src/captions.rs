@@ -17,7 +17,7 @@ pub fn is_youtube_url(url: &str) -> bool {
 }
 
 /// Whether `language` names one subtitle track, rather than a yt-dlp language pattern.
-pub fn is_subtitle_language(language: &str) -> bool {
+pub(crate) fn is_subtitle_language(language: &str) -> bool {
     language != "all"
         && language
             .as_bytes()

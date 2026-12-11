@@ -47,11 +47,10 @@ pub struct WitConfig {
     pub api_version: String,
     /// Request starts allowed per second for each token.
     pub requests_per_second: f64,
-    /// Most concurrent requests per token. Wit answers at about the pace of the audio, so
-    /// keeping up with [`Self::requests_per_second`] takes about the rate times (seconds of
-    /// audio per request + 2). The default, 18, suits 1 request a second with chunks up to 16s.
-    /// Fewer requests run at once while Wit or the network seems overloaded: timeouts and server
-    /// errors halve the requests being sent, and successes raise the limit again.
+    /// Most concurrent requests per token. The default, 18, is [`Self::concurrency_for`] 1
+    /// request a second with requests of up to 16 s. Fewer requests run at once while Wit or
+    /// the network seems overloaded: timeouts and server errors halve the requests being sent,
+    /// and successes raise the limit again.
     pub max_in_flight_per_token: usize,
     /// Attempts per chunk, including the first.
     pub max_attempts: u32,
@@ -73,6 +72,15 @@ pub struct WitConfig {
 }
 
 impl WitConfig {
+    /// Concurrent requests per token that keep up with `requests_per_second` when each request
+    /// carries up to `request` of audio. Wit answers at about the pace of the audio, and upload
+    /// and latency add about 2 s, so this is the rate times (request seconds + 2), from 1 to 64.
+    pub fn concurrency_for(requests_per_second: f64, request: Duration) -> usize {
+        (requests_per_second * (request.as_secs_f64() + 2.0))
+            .ceil()
+            .clamp(1.0, 64.0) as usize
+    }
+
     /// Defaults for the given tokens; blank tokens are dropped.
     pub fn new<I, S>(tokens: I) -> Self
     where
@@ -167,6 +175,19 @@ impl fmt::Debug for WitConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrency_keeps_up_with_the_request_rate() {
+        let concurrency =
+            |rate, seconds| WitConfig::concurrency_for(rate, Duration::from_secs(seconds));
+        assert_eq!(
+            concurrency(1.0, 16),
+            WitConfig::new(["t"]).max_in_flight_per_token
+        );
+        assert_eq!(concurrency(0.5, 5), 4);
+        assert_eq!(concurrency(1e-9, 5), 1);
+        assert_eq!(concurrency(100.0, 60), 64);
+    }
 
     #[test]
     fn trims_tokens_and_redacts_them() {

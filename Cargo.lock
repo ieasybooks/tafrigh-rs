@@ -2302,6 +2302,7 @@ dependencies = [
  "tafrigh",
  "tafrigh-audar",
  "tafrigh-cohere",
+ "tafrigh-tinyasr",
  "tafrigh-wit",
  "tafrigh-youtube",
  "tempfile",
@@ -2318,7 +2319,6 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "reqwest",
  "tafrigh",
  "tafrigh-transcribe",
  "tempfile",
@@ -2351,6 +2351,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tafrigh-tinyasr"
+version = "0.5.0"
+dependencies = [
+ "async-trait",
+ "flate2",
+ "tafrigh",
+ "tafrigh-tinyasr-runtime",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "tafrigh-tinyasr-runtime"
+version = "0.5.0"
+
+[[package]]
 name = "tafrigh-transcribe"
 version = "0.5.0"
 dependencies = [
@@ -2364,6 +2380,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "transcribe-cpp-types",
 ]
 
 [[package]]
@@ -2832,6 +2849,15 @@ dependencies = [
  "float-ord",
  "rayon",
  "tract-nnef",
+]
+
+[[package]]
+name = "transcribe-cpp-types"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e7f97482b15eaef61f3233de7ddbf6b0fcef437e87df2f714408c4b79112d91"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

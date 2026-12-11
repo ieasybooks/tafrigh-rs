@@ -6,7 +6,8 @@ use serde_json::Value;
 
 use super::features::{Filterbank, MEL_BINS, WINDOW_SAMPLES};
 use super::*;
-use crate::segment::Merger;
+use crate::segment::vad::Probabilities;
+use crate::segment::{Merger, SpeechSpan};
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/firered");
 
@@ -213,7 +214,7 @@ fn rejects_invalid_configuration() {
                 threshold,
                 ..Default::default()
             }
-            .validate()
+            .timestamp_params()
             .is_err()
         );
     }
@@ -222,7 +223,7 @@ fn rejects_invalid_configuration() {
             max_speech: Duration::from_millis(510),
             ..Default::default()
         }
-        .validate()
+        .timestamp_params()
         .is_err()
     );
     assert!(
@@ -230,7 +231,7 @@ fn rejects_invalid_configuration() {
             max_speech: Duration::from_millis(511),
             ..Default::default()
         }
-        .validate()
+        .timestamp_params()
         .is_ok()
     );
 }

@@ -10,6 +10,8 @@ pub mod silero;
 
 #[cfg(any(feature = "silero", feature = "firered"))]
 mod timestamps;
+#[cfg(any(feature = "silero", feature = "firered"))]
+mod vad;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,12 +47,6 @@ pub trait Segmenter: Send + Sync {
 }
 
 impl<T: Segmenter + ?Sized> Segmenter for Arc<T> {
-    fn begin(&self) -> Result<Box<dyn SegmentationSession>> {
-        (**self).begin()
-    }
-}
-
-impl<T: Segmenter + ?Sized> Segmenter for Box<T> {
     fn begin(&self) -> Result<Box<dyn SegmentationSession>> {
         (**self).begin()
     }

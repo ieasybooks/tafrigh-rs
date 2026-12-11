@@ -87,6 +87,4 @@ fn main() {
         "cargo:rustc-env=TAFRIGH_LLAMA_BINDINGS={}",
         sources.safe.join("src/lib.rs").display()
     );
-    println!("cargo:include_dir={}", installed.join("include").display());
-    println!("cargo:lib_dir={}", installed.join("lib").display());
 }

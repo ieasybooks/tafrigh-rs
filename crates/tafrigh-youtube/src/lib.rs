@@ -29,7 +29,8 @@ use serde_json::Value;
 use tafrigh::source::{Media, MediaItem, YtDlp};
 use tafrigh::{CaptionProvider, Error, Result, Segment};
 
-pub use captions::{is_subtitle_language, is_youtube_url};
+use captions::is_subtitle_language;
+pub use captions::is_youtube_url;
 
 /// Retrieves manual or original automatic captions in one exact language.
 /// Available word starts are preserved; word ends use the next start or the caption end.

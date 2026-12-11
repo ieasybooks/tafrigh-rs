@@ -72,11 +72,6 @@ impl WitRecognizer {
         &self.language
     }
 
-    /// The configuration in effect.
-    pub fn config(&self) -> &WitConfig {
-        &self.config
-    }
-
     async fn request(
         &self,
         token: usize,

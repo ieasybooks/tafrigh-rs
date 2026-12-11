@@ -521,7 +521,7 @@ fn cohere_rejects_unusable_options_before_loading_a_model() {
         ),
         (
             vec!["--model", "missing.gguf"],
-            "expected a variant (bf16, f16, q8_0, q6_k, q5_k_m, q4_k_m) or an existing .gguf file",
+            "expected a variant (bf16, f16, q8_0, q6_k, q5_k_m, q4_k_m, v2-bf16, v2-f16, v2-q8_0, v2-q6_k, v2-q5_k_m, v2-q4_k_m) or an existing .gguf file",
         ),
         (
             vec!["--max-chunk", "32"],
@@ -1316,7 +1316,7 @@ fn audar_local_files_require_matching_projector_argument() {
 
 #[test]
 fn other_backends_reject_the_audar_projector_flag() {
-    for backend in ["wit", "cohere", "youtube"] {
+    for backend in ["wit", "cohere", "tinyasr", "youtube"] {
         let output = command()
             .args([
                 "recording.mp3",
@@ -1335,5 +1335,106 @@ fn other_backends_reject_the_audar_projector_flag() {
             "{}",
             stderr(&output)
         );
+    }
+}
+
+/// Runs a TinyASR transcription of a missing file without tools on PATH.
+fn tinyasr(args: &[&str]) -> Output {
+    command()
+        .env("PATH", "")
+        .args(["transcribe", "recording.mp3", "--transcriber", "tinyasr"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[cfg(not(feature = "tinyasr"))]
+#[test]
+fn tinyasr_needs_a_build_with_the_tinyasr_feature() {
+    let output = tinyasr(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("cargo install tafrigh-cli --features tinyasr"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(feature = "tinyasr")]
+#[test]
+fn tinyasr_rejects_unused_flags_and_invalid_settings_before_loading() {
+    for (args, expected) in [
+        (
+            vec!["--model", "q8_0"],
+            "'--model': isn't used by --transcriber tinyasr",
+        ),
+        (
+            vec!["--device", "cpu"],
+            "'--device': isn't used by --transcriber tinyasr",
+        ),
+        (
+            vec!["--cohere-batch-size", "8"],
+            "'--cohere-batch-size': isn't used by --transcriber tinyasr",
+        ),
+        (
+            vec!["--resend-gaps", "1"],
+            "'--resend-gaps': isn't used by --transcriber tinyasr",
+        ),
+        (
+            vec!["--wit-token", "x"],
+            "'--wit-token': isn't used by --transcriber tinyasr",
+        ),
+        (
+            vec!["--audar-mmproj", "mmproj.gguf"],
+            "'--audar-mmproj': isn't used by --transcriber tinyasr",
+        ),
+        (
+            vec!["--language", "en"],
+            "expected ar with --transcriber tinyasr",
+        ),
+    ] {
+        let output = tinyasr(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(expected),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let output = tinyasr(&["--threads", &(available + 1).to_string()]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("limited by available CPU parallelism"));
+}
+
+#[cfg(feature = "tinyasr")]
+#[test]
+fn tinyasr_accepts_word_timings_and_its_options_before_tool_checks() {
+    for args in [
+        vec![],
+        vec!["--words", "-f", "words-srt,srt"],
+        vec![
+            "--language",
+            "ar",
+            "--threads",
+            "2",
+            "--model-dir",
+            "models",
+        ],
+        vec!["--vad", "firered", "--max-chunk", "60", "--no-merge"],
+    ] {
+        let output = tinyasr(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).contains("a required program is unavailable"));
     }
 }

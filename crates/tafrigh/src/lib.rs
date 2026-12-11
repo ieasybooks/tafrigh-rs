@@ -14,8 +14,9 @@
 //! - [`Tafrigh`] ties sources, a transcriber and outputs together and reports progress as
 //!   [`Event`]s. [`Tafrigh::captions`] uses a caption provider without audio.
 //!
-//! Backends live in their own crates: `tafrigh-wit` implements [`ChunkRecognizer`] and
-//! `tafrigh-youtube` implements [`CaptionProvider`]. The CLI selects and constructs them.
+//! Backends live in their own crates: `tafrigh-wit`, `tafrigh-cohere`, `tafrigh-audar` and
+//! `tafrigh-tinyasr` implement [`ChunkRecognizer`], and `tafrigh-youtube` implements
+//! [`CaptionProvider`]. The CLI selects and constructs them.
 //!
 //! ```no_run
 //! # async fn demo(recognizer: impl tafrigh::ChunkRecognizer + 'static) -> tafrigh::Result<()> {

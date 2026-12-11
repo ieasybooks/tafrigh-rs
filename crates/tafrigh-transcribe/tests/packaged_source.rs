@@ -23,6 +23,8 @@ fn bundled_source_is_verified_patched_and_reused() {
     assert!(encoder.contains("policy.contiguous_glu"));
     let convolution = std::fs::read_to_string(source.join("src/conformer/conformer.cpp")).unwrap();
     assert!(convolution.contains("value = ggml_cont(ctx, value);"));
+    let v2 = std::fs::read_to_string(source.join("src/arch/cohere_v2/model.cpp")).unwrap();
+    assert!(v2.contains("transcribe::stop_on_repetition(outs[b].generated, kTag)"));
     let marker = source.join("cache-marker");
     std::fs::write(&marker, "retain an unchanged source cache").unwrap();
     assert_eq!(prepare::source(&native, &destination).unwrap(), source);

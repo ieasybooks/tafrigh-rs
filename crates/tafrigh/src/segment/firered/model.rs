@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tract_onnx::prelude::*;
 
 use super::features::{FeatureFrame, Filterbank, HOP_SAMPLES, MEL_BINS, WINDOW_SAMPLES};
+use crate::segment::vad::Probabilities;
 use crate::{Error, Result};
 
 static MODEL_ONNX: &[u8] = include_bytes!("../../../assets/fireredvad_stream_vad_with_cache.onnx");
@@ -64,8 +65,8 @@ pub(super) struct ProbabilityStream {
     batch: Vec<f32>,
 }
 
-impl ProbabilityStream {
-    pub fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
+impl Probabilities for ProbabilityStream {
+    fn push(&mut self, samples: &[f32], out: &mut Vec<f32>) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend_from_slice(samples);
         let mut offset = 0;
@@ -85,7 +86,7 @@ impl ProbabilityStream {
         Ok(())
     }
 
-    pub fn finish(&mut self, out: &mut Vec<f32>) -> Result<()> {
+    fn finish(&mut self, out: &mut Vec<f32>) -> Result<()> {
         // Kaldi snip_edges: a final incomplete window produces no feature frame.
         self.pending.clear();
         if !self.batch.is_empty() {
@@ -93,7 +94,9 @@ impl ProbabilityStream {
         }
         Ok(())
     }
+}
 
+impl ProbabilityStream {
     fn run_batch(&mut self, out: &mut Vec<f32>, keep_state: bool) -> Result<()> {
         let valid = self.batch.len() / MEL_BINS;
         // Only EOF pads a batch. The graph is causal, so trailing rows cannot affect valid ones.
@@ -108,14 +111,7 @@ impl ProbabilityStream {
         let probs = outputs[0]
             .to_plain_array_view::<f32>()
             .map_err(|err| Error::Vad(err.into()))?;
-        for &prob in probs.iter().take(valid) {
-            if !(0.0..=1.0).contains(&prob) {
-                return Err(Error::Vad(
-                    format!("invalid speech probability {prob}").into(),
-                ));
-            }
-            out.push(prob);
-        }
+        out.extend(probs.iter().take(valid));
         if keep_state {
             self.cache = outputs[1].clone().into_tensor();
         }

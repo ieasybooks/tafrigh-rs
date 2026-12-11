@@ -10,22 +10,22 @@ use transcribe_cpp::{
     Backend, DeviceType, Model, ModelOptions, RunOptions, Session, SessionOptions,
 };
 
-use crate::{CohereConfig, CohereError, Device, DownloadProgress, MAX_THREADS};
+use crate::{CohereConfig, CohereError, DownloadProgress, MAX_THREADS};
 
 /// One sample at 16 kHz, in nanoseconds.
 const SAMPLE_NANOS: u64 = 1_000_000_000 / SAMPLE_RATE as u64;
 /// The longest supported audio per call, padding included: 30 s plus 0.5 s on each side.
 /// Longer input can silently lose text even below transcribe.cpp's encoder capacity.
 pub const MAX_AUDIO_DURATION: Duration = Duration::from_secs(31);
-/// The fewest samples the model accepts: its mel frontend needs two frames, one per 160-sample
-/// hop plus the centered one. A shorter chunk lasts under 10 ms, too short for any speech.
-const MIN_SAMPLES: usize = 160;
+/// The fewest samples both models handle: two 160-sample hops (20 ms). Per-feature mel
+/// normalization divides by the valid frame count minus one, so V2 rejects shorter audio and V1
+/// can divide by zero. A shorter chunk is too short for any speech.
+const MIN_SAMPLES: usize = 320;
 static BACKENDS: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// A loaded Cohere model. Clones share the same bounded inference queue and native session.
 #[derive(Debug, Clone)]
 pub struct CohereRecognizer {
-    config: CohereConfig,
     backend: String,
     device_name: String,
     max_audio_duration: Duration,
@@ -109,7 +109,6 @@ impl CohereRecognizer {
             config.batch_wait,
         ));
         Ok(Self {
-            config,
             backend,
             device_name,
             max_audio_duration,
@@ -118,11 +117,6 @@ impl CohereRecognizer {
             threads,
             requests,
         })
-    }
-
-    /// The settings used to load this model.
-    pub fn config(&self) -> &CohereConfig {
-        &self.config
     }
 
     /// Native name of the actual compute backend, such as `CPU`, `CUDA0` or `Metal`.
@@ -166,25 +160,10 @@ fn load_session(config: &CohereConfig, path: &Path) -> Result<(Session, usize), 
         .get_or_init(|| transcribe_cpp::init_backends_default().map_err(|error| error.to_string()))
         .as_ref()
         .map_err(|error| CohereError::Config(error.clone()))?;
-    let gpu = match config.device {
-        Device::Cpu => None,
-        Device::Auto | Device::Gpu | Device::GpuIndex(_) => {
-            let index = match config.device {
-                Device::GpuIndex(index) => index,
-                _ => 0,
-            };
-            let selected = transcribe_cpp::devices()
-                .into_iter()
-                .filter(is_gpu)
-                .nth(index);
-            if selected.is_none() && config.device != Device::Auto {
-                return Err(CohereError::Config(format!(
-                    "GPU {index} is unavailable; use a GPU-enabled build and a working driver, or select cpu"
-                )));
-            }
-            selected
-        }
-    };
+    let gpu = config
+        .device
+        .pick(transcribe_cpp::devices().into_iter().filter(is_gpu))
+        .map_err(|error| CohereError::Config(error.to_string()))?;
     if let Some(gpu) = gpu {
         match open_session(
             config,
@@ -196,7 +175,7 @@ fn load_session(config: &CohereConfig, path: &Path) -> Result<(Session, usize), 
             },
         ) {
             Ok(session) => return Ok(session),
-            Err(error) if config.device == Device::Auto => {
+            Err(error) if config.device.falls_back() => {
                 tracing::warn!(%error, "Cohere GPU loading failed; retrying on CPU");
             }
             Err(error) => return Err(error),
@@ -219,7 +198,8 @@ fn open_session(
     options: &ModelOptions,
 ) -> Result<(Session, usize), CohereError> {
     let model = Model::load_with(path, options)?;
-    if model.arch() != "cohere_asr" {
+    // V1 loads as `cohere_asr`, Cohere Transcribe 2.0 as `cohere_v2`.
+    if !matches!(model.arch().as_str(), "cohere_asr" | "cohere_v2") {
         return Err(CohereError::Config(format!(
             "expected a Cohere GGUF model, found architecture {:?}",
             model.arch()
@@ -288,7 +268,7 @@ impl ChunkRecognizer for CohereRecognizer {
             .map_err(|_| CohereError::WorkerStopped)?;
         let (reply, mut result) = oneshot::channel();
         permit.send(Request {
-            pcm: pcm_f32(&chunk.samples),
+            pcm: pcm_f32(chunk),
             chunk: (chunk.index, chunk.start, chunk.end),
             reply,
         });
@@ -326,13 +306,10 @@ fn samples_in(duration: Duration) -> usize {
     usize::try_from(duration.as_nanos() / u128::from(SAMPLE_NANOS)).unwrap_or(usize::MAX)
 }
 
-fn pcm_f32(samples: &[i16]) -> Vec<f32> {
+fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
     #[cfg(test)]
     tests::converting_pcm();
-    samples
-        .iter()
-        .map(|&sample| f32::from(sample) / 32768.0)
-        .collect()
+    chunk.pcm_f32()
 }
 
 /// What one utterance of a batch produced. When the model repeats itself or runs out of
@@ -473,7 +450,6 @@ mod tests {
     fn fake_recognizer() -> (CohereRecognizer, mpsc::Receiver<Request>) {
         let (requests, receiver) = mpsc::channel(8);
         let recognizer = CohereRecognizer {
-            config: CohereConfig::new("fake.gguf"),
             backend: "fake".into(),
             device_name: "fake".into(),
             max_audio_duration: MAX_AUDIO_DURATION,
@@ -545,7 +521,6 @@ mod tests {
         let window = Duration::from_secs(30);
         let mut options = tafrigh::ChunkOptions {
             max_chunk: window,
-            resend_gaps: None,
             ..tafrigh::ChunkOptions::default()
         };
         assert!(
@@ -617,7 +592,6 @@ mod tests {
             max_chunk: Duration::from_secs(30),
             merge: true,
             padding: None,
-            resend_gaps: None,
             ..ChunkOptions::default()
         };
         let windows = FixedWindows::new(Duration::from_secs(30)).unwrap();
@@ -656,7 +630,6 @@ mod tests {
             max_chunk: Duration::from_secs(1),
             merge: false,
             padding: None,
-            resend_gaps: None,
             ..ChunkOptions::default()
         };
         let windows = FixedWindows::new(Duration::from_secs(1)).unwrap();
@@ -824,7 +797,6 @@ mod tests {
             max_chunk: Duration::from_secs(1),
             merge: false,
             padding: None,
-            resend_gaps: None,
             ..ChunkOptions::default()
         };
         let transcriber = ChunkedTranscriber::new(
@@ -852,14 +824,6 @@ mod tests {
             );
         }
         worker.await.unwrap();
-    }
-
-    #[test]
-    fn converts_pcm_without_clipping_or_offset() {
-        assert_eq!(
-            pcm_f32(&[i16::MIN, 0, 16384, i16::MAX]),
-            [-1.0, 0.0, 0.5, 32767.0 / 32768.0]
-        );
     }
 
     #[test]

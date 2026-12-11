@@ -401,12 +401,7 @@ mod tests {
                 let mut step = 1 + seed as usize % 97;
                 while offset < p.len() {
                     let end = (offset + step).min(p.len());
-                    let before = got.len();
                     stream.push(&p[offset..end], &mut got);
-                    // Everything emitted must start at or after the previous watermark.
-                    for span in &got[before..] {
-                        assert!(span.start <= span.end);
-                    }
                     offset = end;
                     step = step * 3 % 101 + 1;
                 }

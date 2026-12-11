@@ -16,11 +16,15 @@ use crate::{BoxError, Result, Segment, Word};
 
 /// Anything that turns a media file into timed text.
 ///
-/// Implemented by [`ChunkedTranscriber`] for chunk-at-a-time recognizers. Engines that consume
-/// whole files and segment internally (e.g. Whisper) implement this directly.
+/// Implemented by [`ChunkedTranscriber`] for chunk-at-a-time recognizers. An engine that
+/// consumes whole files and segments them itself can implement it directly.
 #[async_trait]
 pub trait Transcriber: Send + Sync {
     /// Transcribes `media`, reporting progress along the way. Segments are in time order.
+    ///
+    /// The pipeline starts decoding the next item when this reports
+    /// [`TranscribeEvent::Segmented`], so an implementation that never reports it processes
+    /// items one at a time.
     async fn transcribe(
         &self,
         media: &Path,

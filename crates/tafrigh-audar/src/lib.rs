@@ -2,8 +2,8 @@
 //! `tafrigh-llama` runtime. Both the decoder and its BF16 audio encoder are required.
 //!
 //! [`AudarRecognizer`] implements [`tafrigh::ChunkRecognizer`] without word timings. Use
-//! merged chunks of up to 29 seconds with 0.5 seconds of padding on each side, and disable
-//! gap resends. The encoder accepts at most [`MAX_AUDIO_DURATION`] including padding.
+//! merged chunks of up to 29 seconds with 0.5 seconds of padding on each side. The encoder
+//! accepts at most [`MAX_AUDIO_DURATION`] including padding.
 //!
 //! Clones share a bounded queue. A CPU worker prepares the next request's audio features
 //! while one decoder sequence runs. Decoding uses the evaluated Arabic assistant prefill,
@@ -31,11 +31,11 @@ mod recognizer;
 mod runtime;
 mod text;
 
-pub use config::{AudarConfig, Device, MAX_THREADS};
+pub use config::AudarConfig;
 pub use error::AudarError;
 pub use model::{
     DownloadProgress, FLASH_REVISION, ModelFiles, ModelMetadata, ModelSource, ModelVariant,
     TURBO_REVISION,
 };
 pub use recognizer::{AudarRecognizer, MAX_AUDIO_DURATION};
-pub use tafrigh::models::default_model_dir;
+pub use tafrigh::models::{Device, MAX_THREADS};

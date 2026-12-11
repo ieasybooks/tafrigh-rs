@@ -1,0 +1,99 @@
+--- a/src/arch/cohere_v2/model.cpp
++++ b/src/arch/cohere_v2/model.cpp
+@@ -26,6 +26,7 @@
+ #include "transcribe-log.h"
+ #include "transcribe-mel.h"
+ #include "transcribe-meta.h"
++#include "transcribe-repetition-guard.h"
+ #include "weights.h"
+ 
+ #include <algorithm>
+@@ -818,6 +819,7 @@
+     std::vector<int32_t> generated;  // without eos
+     bool                 eos       = false;
+     bool                 truncated = false;
++    bool                 repeating = false;  // stopped by the repetition guard
+ };
+ 
+ struct DecodeRequest {
+@@ -849,9 +851,10 @@
+ // (truncated). Polls cancellation between steps; on abort returns
+ // TRANSCRIBE_ERR_ABORTED with the tokens generated so far in `outs`.
+ //
+-// No repetition stop (transcribe::stop_on_repetition): the reference
+-// generate() has none, and parity comes first; a looping transcript runs to
+-// the cap and is reported as truncated.
++// A stream that starts repeating itself stops at the shared repetition guard
++// (transcribe::stop_on_repetition), like the other greedy families, and one
++// cut off at the cap drops a repeating tail. The reference generate() has no
++// guard; TRANSCRIBE_NO_REPETITION_GUARD=1 restores its run-to-the-cap loops.
+ transcribe_status decode_streams(CohereV2Session *                    s,
+                                  CohereV2Model *                      m,
+                                  const std::vector<const Encoded *> & encs,
+@@ -1058,8 +1061,13 @@
+                 continue;
+             }
+             outs[b].generated.push_back(am[i]);
++            if (transcribe::stop_on_repetition(outs[b].generated, kTag)) {
++                outs[b].repeating = true;
++                continue;
++            }
+             if (cur_len >= req.cap) {
+                 outs[b].truncated = true;
++                transcribe::trim_repetition_at_budget_stop(outs[b].generated, kTag);
+                 continue;
+             }
+             still.push_back(b);
+@@ -1106,6 +1114,7 @@
+     std::string              align_error;
+     int                      n_mel_valid = 0;
+     bool                     truncated   = false;
++    bool                     repeating   = false;
+ };
+ 
+ void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, bool dump, PieceResult & pr) {
+@@ -1303,6 +1312,7 @@
+         if (!outs.empty()) {
+             pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+             pr.truncated = outs[0].truncated;
++            pr.repeating = outs[0].repeating;
+         }
+         if (st == TRANSCRIBE_OK && rc.want_words()) {
+             align_piece(m, rc, enc, !long_form && dump >= DumpLevel::Light, pr);
+@@ -1328,6 +1338,9 @@
+         return err;
+     }
+     for (const auto & p : pieces) {
++        if (p.repeating) {
++            s->mark_repetition_stop();
++        }
+         if (p.truncated) {
+             s->was_truncated = true;
+             log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+@@ -1485,6 +1498,7 @@
+             pr.n_mel_valid = encs[b].n_mel_valid;
+             pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
+             pr.truncated   = outs[i].truncated;
++            pr.repeating   = outs[i].repeating;
+             if (st == TRANSCRIBE_OK && rc.want_words()) {
+                 align_piece(m, rc, encs[b], false, pr);
+             }
+@@ -1500,6 +1514,9 @@
+             } else if (st != TRANSCRIBE_OK) {
+                 rs.status     = st;
+                 rs.has_result = false;
++            } else if (pieces[0].repeating) {
++                rs.status = TRANSCRIBE_ERR_OUTPUT_REPETITION;
++                any_trunc = true;
+             } else if (pieces[0].truncated) {
+                 rs.status = TRANSCRIBE_ERR_OUTPUT_TRUNCATED;
+                 any_trunc = true;
+@@ -1540,7 +1557,7 @@
+         s->was_truncated         = false;
+         s->stopped_on_repetition = false;
+         const auto st = transcribe_one(s, m, pcm[b], static_cast<size_t>(n_samples[b]), rc, /*allow_dumps=*/false);
+-        any_trunc     = any_trunc || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED;
++        any_trunc     = any_trunc || st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || st == TRANSCRIBE_ERR_OUTPUT_REPETITION;
+         if (st == TRANSCRIBE_OK || s->has_result) {
+             results[b] = s->capture_result(st);
+         } else {

@@ -4,11 +4,11 @@ pub enum AudarError {
     /// Invalid settings or an unavailable requested device.
     #[error("invalid Audar configuration: {0}")]
     Config(String),
-    /// Model or fixture filesystem failure.
+    /// Reading a model file failed.
     #[error("Audar file error: {0}")]
     Io(#[from] std::io::Error),
-    /// Cache, download or integrity verification failure.
-    #[error("Audar model download failed: {0}")]
+    /// Resolving the model cache or downloading and verifying a model failed.
+    #[error(transparent)]
     Download(#[from] tafrigh::models::ModelDownloadError),
     /// Native loading, audio preparation or inference failure.
     #[error("Audar inference failed: {0}")]

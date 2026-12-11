@@ -1,7 +1,7 @@
 [
   {
-    "name": "Bundled native runtime",
-    "match": ["crates/tafrigh-transcribe/**"],
+    "name": "Bundled native runtimes",
+    "match": ["crates/tafrigh-transcribe/**", "crates/tafrigh-llama/**", "crates/tafrigh-tinyasr-runtime/**"],
     "children": [
       { "name": "Local patches and build", "match": ["**/native/patches/**", "**/native/prepare.rs", "**/build.rs", "**/tests/**"] },
       { "name": "Pinned upstream source and bindings", "fallback": true }
@@ -33,7 +33,10 @@
       { "name": "CLI", "match": ["src/**"] },
       { "name": "Core", "match": ["crates/tafrigh/src/**", "crates/tafrigh/assets/**"] },
       { "name": "Wit", "match": ["crates/tafrigh-wit/src/**"] },
-      { "name": "YouTube", "match": ["crates/tafrigh-youtube/src/**"] }
+      { "name": "YouTube", "match": ["crates/tafrigh-youtube/src/**"] },
+      { "name": "Cohere", "match": ["crates/tafrigh-cohere/src/**"] },
+      { "name": "Audar", "match": ["crates/tafrigh-audar/src/**"] },
+      { "name": "TinyASR", "match": ["crates/tafrigh-tinyasr/src/**"] }
     ]
   },
   {

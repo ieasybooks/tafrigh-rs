@@ -694,7 +694,6 @@ async fn chunk_failures_abort_or_skip() {
     let one_at_a_time = ChunkOptions {
         max_in_flight: Some(1),
         // Each reply covers 0.25s; resends would shift which request fails.
-        resend_gaps: None,
         ..ChunkOptions::default()
     };
     let err = transcriber(&server, one_at_a_time.clone())

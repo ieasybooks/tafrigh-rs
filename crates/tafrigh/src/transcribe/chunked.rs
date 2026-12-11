@@ -9,8 +9,8 @@ use tokio::sync::mpsc;
 
 use super::{ChunkRecognizer, Recognition, Transcriber};
 use crate::audio::{
-    AudioChunk, Decoder, Padding, SAMPLE_RATE, duration_to_samples, samples_to_duration,
-    samples_to_seconds, seconds_to_samples,
+    AudioChunk, Decoder, Padding, SAMPLE_RATE, duration_to_samples, sample_to_f32,
+    samples_to_duration, samples_to_seconds, seconds_to_samples,
 };
 use crate::error::task_result;
 use crate::event::{Progress, TranscribeEvent};
@@ -45,9 +45,10 @@ pub struct ChunkOptions {
     /// [`ChunkRecognizer::max_in_flight`].
     pub max_in_flight: Option<usize>,
     /// Resend speech the recognizer skipped: when a chunk's words leave at least this much
-    /// detected speech uncovered, that stretch goes out again as its own request. Recognizers
-    /// such as Wit sometimes stop transcribing partway through a chunk. Needs word timings;
-    /// `None` disables. Rejected when [`ChunkRecognizer::word_timings`] is false.
+    /// detected speech uncovered, that stretch goes out again as its own request, for
+    /// recognizers such as Wit that sometimes stop transcribing partway through a chunk. Needs
+    /// word timings, so it is rejected when [`ChunkRecognizer::word_timings`] is false. `None`,
+    /// the default, sends each chunk once.
     pub resend_gaps: Option<Duration>,
 }
 
@@ -59,7 +60,7 @@ impl Default for ChunkOptions {
             padding: Some(Padding::silence(Duration::from_millis(500))),
             on_error: OnChunkError::Abort,
             max_in_flight: None,
-            resend_gaps: Some(Duration::from_secs(1)),
+            resend_gaps: None,
         }
     }
 }
@@ -151,11 +152,6 @@ impl ChunkedTranscriber {
     pub fn with_decoder(mut self, decoder: Decoder) -> Self {
         self.decoder = decoder;
         self
-    }
-
-    /// The options in effect.
-    pub fn options(&self) -> &ChunkOptions {
-        &self.options
     }
 
     /// Requests for the speech that `recognized` (the chunk's segments) left out.
@@ -661,7 +657,7 @@ impl Producer {
             decoded += block.len();
             self.chunker.add_audio(&block);
             floats.clear();
-            floats.extend(block.iter().map(|&s| f32::from(s) / 32768.0));
+            floats.extend(block.iter().copied().map(sample_to_f32));
             session.push(&floats, &mut spans)?;
             self.send_chunks(&mut spans)?;
             self.send(Produced::Decoded(samples_to_seconds(decoded)))?;
@@ -856,8 +852,11 @@ mod tests {
         let segmenter = crate::segment::FixedWindows::new(Duration::from_secs(15)).unwrap();
         let recognizer: Arc<dyn ChunkRecognizer> = Arc::new(UntimedRecognizer);
         assert!(!recognizer.word_timings());
-        let error =
-            ChunkedTranscriber::new(segmenter, recognizer, ChunkOptions::default()).unwrap_err();
+        let options = ChunkOptions {
+            resend_gaps: Some(Duration::from_secs(1)),
+            ..ChunkOptions::default()
+        };
+        let error = ChunkedTranscriber::new(segmenter, recognizer, options).unwrap_err();
         assert!(matches!(error, Error::Config(_)));
         assert!(error.to_string().contains("gap resends require"));
     }
@@ -865,15 +864,7 @@ mod tests {
     #[test]
     fn untimed_recognizer_is_accepted_with_gap_resends_disabled() {
         let segmenter = crate::segment::FixedWindows::new(Duration::from_secs(15)).unwrap();
-        ChunkedTranscriber::new(
-            segmenter,
-            UntimedRecognizer,
-            ChunkOptions {
-                resend_gaps: None,
-                ..ChunkOptions::default()
-            },
-        )
-        .unwrap();
+        ChunkedTranscriber::new(segmenter, UntimedRecognizer, ChunkOptions::default()).unwrap();
     }
 
     #[test]

@@ -7,54 +7,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import tarfile
 import tempfile
-import tomllib
-from urllib.request import Request, urlopen
+
+from fetch import download, verified_crate
 
 REPOSITORY = "https://github.com/utilityai/llama-cpp-rs"
-
-
-def download(url):
-    request = Request(url, headers={"User-Agent": "tafrigh-native-update"})
-    with urlopen(request, timeout=60) as response:
-        return response.read()
-
-
-def verified_crate(name, version, work):
-    records = [json.loads(line) for line in download(
-        f"https://index.crates.io/{name[:2]}/{name[2:4]}/{name}"
-    ).splitlines()]
-    releases = [entry for entry in records if entry["vers"] == version and not entry.get("yanked")]
-    if len(releases) != 1:
-        raise ValueError(f"{name} {version} must be an available, non-yanked release")
-    archive = f"{name}-{version}.crate"
-    url = f"https://static.crates.io/crates/{name}/{archive}"
-    data = download(url)
-    checksum = hashlib.sha256(data).hexdigest()
-    if checksum != releases[0]["cksum"]:
-        raise ValueError(f"{archive}: registry SHA-256 mismatch")
-    path = work / archive
-    path.write_bytes(data)
-    with tarfile.open(path, "r:gz") as bundle:
-        for member in bundle.getmembers():
-            parts = Path(member.name).parts
-            if not parts or parts[0] != f"{name}-{version}" or ".." in parts:
-                raise ValueError(f"unexpected archive member: {member.name}")
-            if not (member.isfile() or member.isdir()):
-                raise ValueError(f"unexpected archive member type: {member.name}")
-        bundle.extractall(work, filter="data")
-    root = work / f"{name}-{version}"
-    manifest = tomllib.loads((root / "Cargo.toml").read_text())
-    package = manifest["package"]
-    if (package["name"], package["version"], package["repository"]) != (name, version, REPOSITORY):
-        raise ValueError(f"unexpected package identity: {archive}")
-    vcs = json.loads((root / ".cargo_vcs_info.json").read_text())["git"]
-    if vcs.get("dirty"):
-        raise ValueError(f"{archive} came from a dirty checkout")
-    entry = dict(name=name, archive=archive, url=url, sha256=checksum,
-                 commit=vcs["sha1"], license=package["license"])
-    return root, manifest, data, entry
 
 
 def generate(crate, version, work, previous):
@@ -63,7 +20,7 @@ def generate(crate, version, work, previous):
     roots = {}
     manifests = {}
     for name in ("llama-cpp-sys-2", "llama-cpp-2"):
-        root, manifest, data, entry = verified_crate(name, version, work)
+        root, manifest, data, entry = verified_crate(name, version, work, REPOSITORY)
         roots[name], manifests[name] = root, manifest
         files["native/" + entry["archive"]] = data
         metadata["archives"].append(entry)

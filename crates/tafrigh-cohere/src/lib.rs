@@ -1,10 +1,11 @@
 //! Local [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026)
+//! (V1) and [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2)
 //! speech recognition through transcribe.cpp.
 //!
 //! [`CohereRecognizer`] implements [`tafrigh::ChunkRecognizer`]. It accepts mono 16 kHz
 //! PCM chunks and returns punctuated Arabic or English text without word timings. Decoding,
-//! Silero VAD, padding and output formats stay in tafrigh. Disable gap resends when constructing
-//! a [`tafrigh::ChunkedTranscriber`]. Each recognized chunk becomes one segment. Chunks,
+//! Silero VAD, padding and output formats stay in tafrigh. Each recognized chunk becomes one
+//! segment. Chunks,
 //! including padding, must not exceed [`MAX_AUDIO_DURATION`] (31 seconds); longer input
 //! can silently lose text in the model even though the native encoder accepts it.
 //!
@@ -13,8 +14,10 @@
 //! The `cuda` feature enables NVIDIA GPUs; the bundled runtime enables Metal on Apple by default.
 //! Building requires `CMake` and a C++ compiler. Model weights are not bundled.
 //!
-//! Select a pinned [`ModelVariant`] (`Q8_0` by default) or a local [`ModelSource::Local`] file.
-//! Variants download on first use into [`default_model_dir`], with streaming SHA-256
+//! Select a pinned [`ModelVariant`] (V1 `Q8_0` by default, `v2-` names for V2) or a local
+//! [`ModelSource::Local`] file of either model. Both stop a chunk that starts repeating itself
+//! and keep the text before the repeats.
+//! Variants download on first use into [`tafrigh::models::default_model_dir`], with streaming SHA-256
 //! verification before publication. [`CohereConfig::model_dir`] overrides the cache location;
 //! [`CohereRecognizer::load_with_progress`] reports bytes for a progress bar.
 //!
@@ -33,9 +36,10 @@ mod error;
 mod model;
 mod recognizer;
 
-pub use config::{CohereConfig, Device, Language, MAX_BATCH_SIZE, MAX_THREADS};
+pub use config::{CohereConfig, Language, MAX_BATCH_SIZE};
 pub use error::CohereError;
 pub use model::{
-    DownloadProgress, MODEL_REVISION, ModelMetadata, ModelSource, ModelVariant, default_model_dir,
+    DownloadProgress, MODEL_REVISION, ModelMetadata, ModelSource, ModelVariant, V2_MODEL_REVISION,
 };
 pub use recognizer::{CohereRecognizer, MAX_AUDIO_DURATION};
+pub use tafrigh::models::{Device, MAX_THREADS};
