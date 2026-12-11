@@ -83,7 +83,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
   **Choices:** `silero`, `firered`, `none`
 
   **Default:** `silero`
-- **`--max-chunk <SECONDS>`** — Longest chunk sent for recognition, in seconds [default: 15 for wit, 30 for cohere, 29 for audar, 20 for tinyasr]. Including padding: Wit allows up to 60 on dictation and 20 on speech, Cohere 31, Audar 30; TinyASR has no limit. With the default --pad 0.5, use at most 30 for Cohere or 29 for Audar.
+- **`--max-chunk <SECONDS>`** — Longest chunk sent for recognition, in seconds [default: 15 for wit, 30 for cohere, 29 for cohere v2 models and audar, 20 for tinyasr]. Including padding: Wit allows up to 60 on dictation and 20 on speech, Cohere 31, Audar 30; TinyASR has no limit. With the default --pad 0.5, use at most 30 for Cohere or 29 for Audar. Cohere v2 models run requests over 30 s one at a time, which is slower.
 - **`--merge`** — Merge consecutive speech up to --max-chunk: fewer requests and more context per request [default: on for cohere, audar and tinyasr, off for wit]. Wit and TinyASR segments follow their utterances; Cohere and Audar give one segment per chunk.
 - **`--vad-threshold <P>`** — Speech probability threshold [default: 0.15 for silero, 0.4 for firered]; speech ends below this minus 0.15 (at least 0.01). At 0.5, Silero misses much melodic recitation.
 - **`--min-speech-ms <MS>`** — Shortest speech kept, in milliseconds.

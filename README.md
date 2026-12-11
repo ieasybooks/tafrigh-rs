@@ -44,7 +44,7 @@ tafrigh lecture.mp3 --transcriber cohere
 tafrigh lectures/ --transcriber cohere --model v2-q8_0 -r -o transcripts -f srt,txt
 ```
 
-Cohere merges speech into chunks of up to 30 s and gives one subtitle cue per chunk, without word timings. See the [Cohere guide](docs/guide.md#cohere-transcribe) for variants, devices and speed.
+Cohere merges speech into chunks of up to 30 s (29 s for the `v2-*` models) and gives one subtitle cue per chunk, without word timings. See the [Cohere guide](docs/guide.md#cohere-transcribe) for variants, devices and speed.
 
 Audar-ASR V1 is an Arabic backend with Turbo and Flash models, included in release archives. To build from source, use `cargo install tafrigh-cli --locked --features audar` (CMake, a C++ compiler and libclang required), or `--features audar,cuda` for NVIDIA GPUs. The default Turbo Q8_0 downloads a 2.17 GB decoder and its required 0.64 GB BF16 audio encoder.
 

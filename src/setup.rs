@@ -308,6 +308,14 @@ const COHERE_CHUNKING: Chunking = Chunking {
     merge: true,
 };
 
+/// Cohere Transcribe 2.0 batches audio of up to 30 s and runs longer audio alone, so 29 s
+/// chunks leave room for the default 0.5 s padding and keep every chunk in the batch.
+#[cfg(feature = "cohere")]
+const COHERE_V2_CHUNKING: Chunking = Chunking {
+    max_chunk: 29.0,
+    merge: true,
+};
+
 impl Audio {
     /// Decoding, segmentation and chunking from the segmentation options, using `default`
     /// for chunking options that weren't typed.
@@ -417,7 +425,17 @@ fn wit(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
 /// The Cohere backend.
 #[cfg(feature = "cohere")]
 fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
-    let audio = Audio::new(args, typed, COHERE_CHUNKING)?;
+    let models = &args.models;
+    let model = match model_choice(models, &ModelVariant::ALL.map(ModelVariant::name))? {
+        ModelChoice::Variant(variant) => ModelSource::Variant(variant),
+        ModelChoice::File(path) => ModelSource::Local(path),
+    };
+    // A local file's model is only known once loaded; it gets V1's chunking.
+    let chunking = match &model {
+        ModelSource::Variant(variant) if variant.is_v2() => COHERE_V2_CHUNKING,
+        _ => COHERE_CHUNKING,
+    };
+    let audio = Audio::new(args, typed, chunking)?;
     audio.check_limit(tafrigh_cohere::MAX_AUDIO_DURATION, "Cohere")?;
     let language = match args.language.as_deref() {
         None => Language::default(),
@@ -427,7 +445,6 @@ fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
                 .reason("expected ar or en with --transcriber cohere")
         })?,
     };
-    let models = &args.models;
     if let Some(size) = models.cohere_batch_size
         && !(1..=MAX_BATCH_SIZE).contains(&size)
     {
@@ -437,10 +454,6 @@ fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
     }
     let threads = local_threads(models)?;
     let device = device(models)?;
-    let model = match model_choice(models, &ModelVariant::ALL.map(ModelVariant::name))? {
-        ModelChoice::Variant(variant) => ModelSource::Variant(variant),
-        ModelChoice::File(path) => ModelSource::Local(path),
-    };
     let mut cohere = CohereConfig::new(model);
     cohere.model_dir.clone_from(&models.model_dir);
     cohere.language = language;
@@ -919,6 +932,12 @@ mod tests {
         assert_eq!(
             chunking(&[&cohere[..], &["--no-merge", "--max-chunk", "15"]].concat()),
             (Duration::from_secs(15), false)
+        );
+        let v2 = [&cohere[..], &["--model", "v2-bf16"]].concat();
+        assert_eq!(chunking(&v2), (Duration::from_secs(29), true));
+        assert_eq!(
+            chunking(&[&v2[..], &["--max-chunk", "20"]].concat()),
+            (Duration::from_secs(20), true)
         );
     }
 

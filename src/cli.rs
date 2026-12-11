@@ -270,9 +270,10 @@ pub struct Segmentation {
     pub vad: Vad,
 
     /// Longest chunk sent for recognition, in seconds [default: 15 for wit, 30 for cohere, 29 for
-    /// audar, 20 for tinyasr]. Including padding: Wit allows up to 60 on dictation and 20 on
-    /// speech, Cohere 31, Audar 30; TinyASR has no limit. With the default --pad 0.5, use at most
-    /// 30 for Cohere or 29 for Audar.
+    /// cohere v2 models and audar, 20 for tinyasr]. Including padding: Wit allows up to 60 on
+    /// dictation and 20 on speech, Cohere 31, Audar 30; TinyASR has no limit. With the default
+    /// --pad 0.5, use at most 30 for Cohere or 29 for Audar. Cohere v2 models run requests over
+    /// 30 s one at a time, which is slower.
     #[usage(long, value_name = "SECONDS")]
     pub max_chunk: Option<f64>,
 
