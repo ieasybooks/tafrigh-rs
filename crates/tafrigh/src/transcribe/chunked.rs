@@ -281,6 +281,9 @@ impl Transcriber for ChunkedTranscriber {
                                     }
                                 }
                             }
+                            if resent && !recognized.segments.is_empty() {
+                                split_at_gap(&mut segments, &meta);
+                            }
                             segments.extend(
                                 recognized.segments.into_iter().map(|s| (meta.index, s)),
                             );
@@ -327,6 +330,53 @@ impl Transcriber for ChunkedTranscriber {
         segments.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.start.total_cmp(&y.start)));
         Ok(segments.into_iter().map(|(_, segment)| segment).collect())
     }
+}
+
+// A successful retry may belong between words of a single original utterance.
+// Its parent has already completed, and the final sort orders the three pieces.
+fn split_at_gap(segments: &mut Vec<(usize, Segment)>, gap: &ChunkMeta) {
+    let Some((_, host)) = segments
+        .iter_mut()
+        .rev()
+        .find(|(index, s)| *index == gap.index && s.start < gap.start && gap.end < s.end)
+    else {
+        return;
+    };
+    let cut = host.words.partition_point(|w| w.start < gap.start);
+    if cut == 0 || cut >= host.words.len() {
+        return;
+    }
+    let words = host.words.split_off(cut);
+    let split = host
+        .text
+        .match_indices(|ch: char| !ch.is_whitespace())
+        .filter(|(i, _)| *i == 0 || host.text[..*i].ends_with(char::is_whitespace))
+        .nth(cut)
+        .map(|(i, _)| i)
+        .or_else(|| host.text.rfind(&words[0].text));
+    let text = if let Some(i) = split {
+        let right = host.text.split_off(i);
+        host.text.truncate(host.text.trim_end().len());
+        right
+    } else {
+        let join = |words: &[Word]| {
+            words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        host.text = join(&host.words);
+        join(&words)
+    };
+    let right = Segment {
+        start: words[0].start,
+        end: host.end,
+        text,
+        words,
+    };
+    host.end = host.words[cut - 1].end;
+    segments.push((gap.index, right));
 }
 
 /// Recognition requests queued for one file, for logs. Retries inside the recognizer are not
@@ -894,6 +944,72 @@ mod tests {
             end,
             text: text.into(),
             confidence: None,
+        }
+    }
+
+    async fn transcribe_gaps(recognizer: impl ChunkRecognizer + 'static) -> Vec<Segment> {
+        let duration = Duration::from_secs(3);
+        let opts = ChunkOptions {
+            padding: None,
+            max_chunk: duration,
+            max_in_flight: Some(1),
+            resend_gaps: Some(Duration::from_millis(500)),
+            ..Default::default()
+        };
+        let pipe = ChunkedTranscriber::new(
+            crate::segment::FixedWindows::new(duration).unwrap(),
+            recognizer,
+            opts,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speech.wav");
+        std::fs::write(&path, request(0, 3 * S, 0, &[]).chunk.wav_bytes()).unwrap();
+        pipe.transcribe(&path, &crate::NoProgress).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn recovered_words_go_inside_their_utterance() {
+        struct Gap(bool);
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for Gap {
+            async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
+                let u = if chunk.start == 0.0 {
+                    Utterance {
+                        text: "A, B!".into(),
+                        words: vec![word(0., 0.4, "A"), word(2.5, 2.8, "B")],
+                    }
+                } else {
+                    Utterance {
+                        text: "middle".into(),
+                        words: if self.0 {
+                            vec![word(0., 2., "middle")]
+                        } else {
+                            vec![]
+                        },
+                    }
+                };
+                Ok(Recognition {
+                    utterances: vec![u],
+                })
+            }
+        }
+        for timed in [true, false] {
+            let s = transcribe_gaps(Gap(timed)).await;
+            assert_eq!(
+                s.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+                ["A,", "middle", "B!"]
+            );
+            assert!(s.windows(2).all(|x| x[0].end <= x[1].start));
+            if timed {
+                assert_eq!(
+                    s.iter()
+                        .flat_map(|s| &s.words)
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["A", "middle", "B"]
+                );
+            }
         }
     }
 
