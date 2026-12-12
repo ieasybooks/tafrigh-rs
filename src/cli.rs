@@ -471,7 +471,7 @@ pub struct Tools {
     #[usage(long, value_name = "DIR", value_hint = usage_rs::ValueHint::DirPath)]
     pub download_dir: Option<PathBuf>,
 
-    /// Save yt-dlp's metadata for each URL as <id>.info.json.
+    /// Save yt-dlp's metadata for each URL as .tafrigh-metadata/<id>.info.json in the download directory.
     #[usage(long, negate = "no-save-metadata")]
     pub save_metadata: bool,
 

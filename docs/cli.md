@@ -150,7 +150,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
 ### Downloads and tools
 - **`--yt-dlp-args <ARGS>`** — Extra yt-dlp arguments, e.g. "--cookies cookies.txt --playlist-items 1-10".
 - **`--download-dir <DIR>`** — Where downloaded audio goes [default: -o, or the current directory].
-- **`--save-metadata`** — Save yt-dlp's metadata for each URL as &lt;id>.info.json.
+- **`--save-metadata`** — Save yt-dlp's metadata for each URL as .tafrigh-metadata/&lt;id>.info.json in the download directory.
 - **`--yt-dlp <PATH>`** — yt-dlp executable, needed for URL inputs.
 
   **Default:** `yt-dlp`

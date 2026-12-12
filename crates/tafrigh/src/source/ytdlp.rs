@@ -141,7 +141,7 @@ impl YtDlp {
         self
     }
 
-    /// Writes yt-dlp's JSON for each resolved URL to `<download dir>/<id>.info.json`.
+    /// Writes yt-dlp's JSON for each resolved URL to `<download dir>/.tafrigh-metadata/<id>.info.json`.
     #[must_use]
     pub fn save_metadata(mut self, save: bool) -> Self {
         self.save_metadata = save;
@@ -213,16 +213,14 @@ impl YtDlp {
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or_else(|| "metadata".to_owned(), sanitize);
-            tokio::fs::create_dir_all(&self.download_dir)
+            let directory = self.download_dir.join(".tafrigh-metadata");
+            tokio::fs::create_dir_all(&directory)
                 .await
-                .map_err(|err| {
-                    Error::io(format!("creating {}", self.download_dir.display()), err)
-                })?;
-            let path = self.download_dir.join(format!("{id}.info.json"));
-            let pretty = serde_json::to_vec_pretty(&info).expect("JSON value serializes");
-            tokio::fs::write(&path, pretty)
-                .await
-                .map_err(|err| Error::io(format!("writing {}", path.display()), err))?;
+                .map_err(|e| Error::io(format!("creating {}", directory.display()), e))?;
+            let path = directory.join(format!("{id}.info.json"));
+            crate::output::write_atomic(&path, |sink| {
+                Ok(serde_json::to_writer_pretty(sink, &info)?)
+            })?;
         }
 
         let mut entries = Vec::new();
@@ -558,6 +556,25 @@ ERROR: [youtube] b: Video unavailable
         );
         std::fs::write(&published, b"bad").unwrap();
         assert!(cache.lookup().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_preserves_same_named_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("list.info.json");
+        std::fs::write(&transcript, "[]").unwrap();
+        let json = br#"{"id":"list","entries":[]}"#;
+        YtDlp::new(dir.path())
+            .save_metadata(true)
+            .items("https://example.org", json)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(transcript).unwrap(), "[]");
+        let saved = std::fs::read(dir.path().join(".tafrigh-metadata/list.info.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&saved).unwrap()["id"],
+            "list"
+        );
     }
 
     #[test]

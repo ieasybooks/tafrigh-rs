@@ -153,7 +153,7 @@ fn stage(
     create().map_err(|e| Error::io(format!("writing {}", path.display()), e))
 }
 
-fn write_atomic(
+pub(crate) fn write_atomic(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
 ) -> Result<()> {
