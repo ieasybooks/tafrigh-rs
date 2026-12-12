@@ -143,10 +143,17 @@ async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRe
             Arc::new(recognizer)
         }
         #[cfg(feature = "cohere")]
-        Recognizer::Cohere(config) => {
+        Recognizer::Cohere {
+            config,
+            word_timings,
+        } => {
             let model = config.model.clone();
             let recognizer = download(ui, format!("Cohere Transcribe {model}"), async |progress| {
-                CohereRecognizer::load_with_progress(config, progress).await
+                if word_timings {
+                    CohereRecognizer::load_with_word_timings(config, progress).await
+                } else {
+                    CohereRecognizer::load_with_progress(config, progress).await
+                }
             })
             .await?;
             tracing::info!(

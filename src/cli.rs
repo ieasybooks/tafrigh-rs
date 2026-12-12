@@ -217,7 +217,7 @@ pub struct Output {
     pub formats: Vec<FormatChoice>,
 
     /// Also write word timings as <id>.words.<ext> for each chosen srt, vtt, csv, tsv or json
-    /// format (one cue or row per word).
+    /// format (one cue or row per word). Cohere requires a v2- or v2-nano- model for this.
     #[usage(long, negate = "no-words")]
     pub words: bool,
 

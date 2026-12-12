@@ -92,11 +92,24 @@ Both CUDA archives include native code for Turing, Ampere, Ada, Hopper and Black
 
 - Cohere merges consecutive speech into chunks of up to 30 s by default (`--merge --max-chunk 30`). In tafrigh's measurements, that was more accurate and faster than Wit's 15 s chunks; see [Speed and accuracy](#speed-and-accuracy). Use `--no-merge --max-chunk 15` for shorter subtitle cues.
 - The `v2-*` models merge up to 29 s instead (`--merge --max-chunk 29`). Cohere Transcribe 2.0 batches requests of up to 30 s and runs longer ones one at a time, so 29 s plus the default padding keeps every chunk in the batch.
-- There are no word timings. Each chunk becomes one subtitle cue, so cues can be as long as the chunk. `--words` and the `words-*` formats are errors with Cohere, and `--resend-gaps` doesn't apply.
+- Each chunk becomes one subtitle cue. V2 and Nano can also return [word timings](#cohere-word-timings). V1 does not support word timings. The CLI reserves `--resend-gaps` for Wit.
 - When the model starts repeating itself or reaches its token limit, tafrigh keeps the chunk's text up to that point, with the repeats dropped, and prints a warning. Upstream transcribe.cpp runs V2 without this guard, so a looping chunk would keep the repeats up to the limit; tafrigh's runtime adds it.
 - Punctuation is always on.
 - A chunk, padding included, must be at most 31 s: with the default `--pad 0.5` on each side, `--max-chunk` must be at most 30. Longer inputs can silently omit speech even though transcribe.cpp advertises a 400 s encoder capacity ([upstream issue](https://github.com/handy-computer/transcribe.cpp/issues/128)). tafrigh rejects settings that exceed this limit before loading a model; reduce `--max-chunk` or `--pad`. Long recordings still work: tafrigh splits them into supported chunks.
 - The model can invent text for silence and noise. Speech detection removes them, so avoid `--vad none` on noisy recordings.
+
+### Cohere word timings
+
+Cohere Transcribe 2.0 and 2.0 Nano can align each recognized word to the audio. Add `--words` to get a second file with one cue or row per word for each selected SRT, VTT, CSV, TSV or JSON output. For example, the first command writes `lecture.srt` and `lecture.words.srt`. The second writes only `lecture.words.json`.
+
+```sh
+tafrigh lecture.mp3 --transcriber cohere --model v2-q8_0 -f srt --words
+tafrigh lecture.mp3 --transcriber cohere --model v2-nano-q4_k_m -f words-json
+```
+
+Alignment takes extra time. It runs only when you request a word format, so `-f all` alone skips it. With timings enabled, the ordinary subtitle cue for each aligned chunk starts at its first word and ends at its last. Times are estimates. Cohere does not report word confidence. For a local GGUF, tafrigh checks the model's timing support when it loads the file.
+
+GPU batches can group chunks differently between runs, which can change a few words. For a repeatable comparison with and without alignment, use `--cohere-batch-size 1` in both runs.
 
 ## Audar-ASR V1
 
@@ -413,7 +426,9 @@ let transcriber = ChunkedTranscriber::new(segmenter, recognizer, ChunkOptions::d
 let segments = transcriber.transcribe("lecture.mp3".as_ref(), &NoProgress).await?;
 ```
 
-Cohere returns punctuated text with one segment per chunk and no word timings. `MAX_AUDIO_DURATION` and `ChunkRecognizer::max_audio_duration()` limit audio including padding to 31 seconds, or less if the native session reports a smaller capacity. Longer input can silently lose text even below the native encoder's capacity. `ChunkedTranscriber::new` rejects oversized chunk settings, and direct `recognize` calls reject oversized PCM before queueing inference. Chunks shorter than 20 ms, which the models can't normalize, give no text. The normal 15-second library chunk policy still applies; 30-second chunks with the default 0.5-second padding on each side also fit, though Cohere Transcribe 2.0 batches only requests of up to 30 seconds and runs longer ones alone. GPU builds use Metal on Apple or the crate's `cuda` feature on NVIDIA; CPU works elsewhere. `Device` (shared with Audar, from `tafrigh::models`) picks where the model runs: `Device::Auto` attempts the available GPU and retries loading on CPU if needed, `Device::Cpu` selects CPU, and `Device::Gpu` requires a GPU. `Device::GpuIndex(N)` selects the zero-based Nth GPU in transcribe.cpp's GPU list and fails if unavailable. `backend()` and `device_name()` show the actual choice. Model or session load failures can trigger automatic CPU fallback; inference failures are reported.
+Cohere returns punctuated text with one segment per chunk. To enable word timings with V2 or Nano, use `CohereRecognizer::load_with_word_timings(config, |_| {}).await?`. The callback receives download progress. Each word's start and end are in seconds from the start of the padded chunk. `ChunkedTranscriber` maps those times back to the source audio.
+
+`MAX_AUDIO_DURATION` and `ChunkRecognizer::max_audio_duration()` limit audio including padding to 31 seconds, or less if the native session reports a smaller capacity. Longer input can silently lose text even below the native encoder's capacity. `ChunkedTranscriber::new` rejects oversized chunk settings, and direct `recognize` calls reject oversized PCM before queueing inference. Chunks shorter than 20 ms, which the models can't normalize, give no text. The normal 15-second library chunk policy still applies; 30-second chunks with the default 0.5-second padding on each side also fit, though Cohere Transcribe 2.0 batches only requests of up to 30 seconds and runs longer ones alone. GPU builds use Metal on Apple or the crate's `cuda` feature on NVIDIA; CPU works elsewhere. `Device` (shared with Audar, from `tafrigh::models`) picks where the model runs: `Device::Auto` attempts the available GPU and retries loading on CPU if needed, `Device::Cpu` selects CPU, and `Device::Gpu` requires a GPU. `Device::GpuIndex(N)` selects the zero-based Nth GPU in transcribe.cpp's GPU list and fails if unavailable. `backend()` and `device_name()` show the actual choice. Model or session load failures can trigger automatic CPU fallback; inference failures are reported.
 
 CUDA builds need the NVIDIA CUDA toolkit and its runtime libraries. CMake locates them through its normal toolkit search, including `CUDAToolkit_ROOT` or `CUDA_PATH` for a nonstandard installation. The [`tafrigh-transcribe`](../crates/tafrigh-transcribe) package bundles the pinned native source, Rust bindings and local CUDA patches; ordinary builds need no separate transcribe.cpp installation. It also supplies the CUDA runtime, cuBLAS and driver link dependencies omitted by the upstream static-library manifest. Cross-compilation and custom static CUDA-runtime configurations are not validated.
 

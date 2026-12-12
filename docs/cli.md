@@ -67,7 +67,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
   **Choices:** `all`, `txt`, `srt`, `vtt`, `csv`, `tsv`, `json`, `words-srt`, `words-vtt`, `words-csv`, `words-tsv`, `words-json`
 
   **Default:** `all`
-- **`--words`** — Also write word timings as &lt;id>.words.&lt;ext> for each chosen srt, vtt, csv, tsv or json format (one cue or row per word).
+- **`--words`** — Also write word timings as &lt;id>.words.&lt;ext> for each chosen srt, vtt, csv, tsv or json format (one cue or row per word). Cohere requires a v2- or v2-nano- model for this.
 - **`--min-words <N>`** — Merge segments with fewer words into the following ones (0 disables).
 
   **Default:** `1`

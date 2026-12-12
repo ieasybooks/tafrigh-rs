@@ -67,11 +67,11 @@ tafrigh "https://www.youtube.com/playlist?list=…" --transcriber wit --skip-exi
 Runs on your machine, on its GPU when there is one.
 
 - The default is Cohere Transcribe Arabic 07-2026 (`q8_0`, 2.41 GB). Use `v2-q8_0` for Cohere Transcribe 2.0 (2.35 GB) or `v2-nano-q4_k_m` for the smallest 2.0 Nano model (335 MB). Models download on first use.
-- **Output:** one subtitle cue per chunk of up to 30 s of speech (29 s for `v2-*` models), without word timings.
+- Each chunk becomes one subtitle cue, up to 30 s of speech (29 s for `v2-*` models). V2 and Nano can also write one cue per word with `--words`.
 
 ```sh
 tafrigh lecture.mp3 --transcriber cohere
-tafrigh lecture.mp3 --transcriber cohere --model v2-nano-q4_k_m --device cpu
+tafrigh lecture.mp3 --transcriber cohere --model v2-nano-q4_k_m --device cpu -f srt --words
 tafrigh lectures/ --transcriber cohere --model v2-q8_0 -r -o transcripts -f srt,txt
 ```
 

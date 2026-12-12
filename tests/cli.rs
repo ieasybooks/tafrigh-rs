@@ -497,12 +497,12 @@ fn cohere_rejects_unusable_options_before_loading_a_model() {
             "'--resend-gaps': isn't used by --transcriber cohere",
         ),
         (
-            vec!["--no-words"],
-            "'--words': isn't used by --transcriber cohere",
+            vec!["-f", "srt", "--words"],
+            "word timings require Cohere Transcribe 2.0 or 2.0 Nano",
         ),
         (
-            vec!["-f", "srt,words-srt"],
-            "needs word timings, which --transcriber cohere doesn't provide",
+            vec!["--model", "q4_k_m", "-f", "srt,words-srt"],
+            "word timings require Cohere Transcribe 2.0 or 2.0 Nano",
         ),
         (
             vec!["-l", "fr"],
