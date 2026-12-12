@@ -856,47 +856,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn prefetches_the_next_remote_download_during_transcription() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let log = dir.join("events.log");
-        let script = dir.join("yt-dlp.sh");
-        let script_body = r#"#!/bin/sh
-if [ "$1" = "--flat-playlist" ]; then
-  printf '%s\n' '{"entries":[{"id":"item1","title":"One","webpage_url":"https://example.com/item1"},{"id":"item2","title":"Two","webpage_url":"https://example.com/item2"}]}'
-  exit 0
-fi
-template=
-previous=
-for arg in "$@"; do
-  if [ "$previous" = "-o" ]; then template=$arg; fi
-  previous=$arg
-done
-url=
-for arg in "$@"; do url=$arg; done
-case "$url" in
-  *item1*) id=item1 ;;
-  *item2*) id=item2 ;;
-  *) exit 1 ;;
-esac
-path=$(printf '%s' "$template" | sed 's/%(id)s/'"$id"'/g; s/%(ext)s/wav/g')
-mkdir -p "$(dirname "$path")"
-printf '%s download start %s\n' "$(date +%s)" "$id" >> "__LOG__"
-printf 'audio' > "$path"
-printf '%s\n' "$path"
-"#
-        .replace("__LOG__", log.to_str().unwrap());
-        std::fs::write(&script, script_body).unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
-
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/yt-dlp-prefetch.sh");
         let transcriber = RecordingTranscriber { log: log.clone() };
         let tafrigh = Tafrigh::builder(transcriber)
             .output(OutputWriter::new().formats([BuiltinFormat::Txt]))
             .output_mode(OutputMode::Flat(dir.join("outputs")))
-            .ytdlp(YtDlp::new(dir.join("downloads")).program(&script))
+            .ytdlp(
+                YtDlp::new(dir.join("downloads"))
+                    .program(script)
+                    .args(["--event-log", log.to_str().unwrap()]),
+            )
             .build();
         let events = Mutex::new(Vec::new());
         let collect = |event: Event| events.lock().unwrap().push(event);
