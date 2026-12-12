@@ -425,9 +425,9 @@ pub enum WitEndpoint {
 /// Models that run on this machine.
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct Models {
-    /// Model variant or local .gguf decoder file. Cohere Transcribe Arabic (V1): bf16, f16,
-    /// q8_0 (default), q6_k, q5_k_m or q4_k_m; Cohere Transcribe 2.0: the same with a v2-
-    /// prefix, such as v2-q8_0. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
+    /// Model variant or local .gguf decoder file. Cohere V1 accepts bf16, f16, q8_0 (default),
+    /// q6_k, q5_k_m or q4_k_m. Prefix the same names with v2- for Cohere Transcribe 2.0
+    /// or v2-nano- for 2.0 Nano, e.g. v2-nano-q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
     /// flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
     #[usage(long, value_name = "VARIANT|FILE", value_hint = usage_rs::ValueHint::FilePath)]
     pub model: Option<String>,

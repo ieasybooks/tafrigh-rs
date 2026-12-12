@@ -935,6 +935,8 @@ mod tests {
         );
         let v2 = [&cohere[..], &["--model", "v2-bf16"]].concat();
         assert_eq!(chunking(&v2), (Duration::from_secs(29), true));
+        let nano = [&cohere[..], &["--model", "v2-nano-q4_k_m"]].concat();
+        assert_eq!(chunking(&nano), (Duration::from_secs(29), true));
         assert_eq!(
             chunking(&[&v2[..], &["--max-chunk", "20"]].concat()),
             (Duration::from_secs(20), true)
