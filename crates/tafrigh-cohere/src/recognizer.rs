@@ -566,7 +566,7 @@ fn recognition(transcript: Transcript) -> Recognition {
             confidence: None,
         })
         .collect();
-    preserve_unaligned_marks(text, &mut words);
+    preserve_display_text(text, &mut words);
     Recognition {
         utterances: vec![Utterance {
             text: text.into(),
@@ -575,28 +575,49 @@ fn recognition(transcript: Transcript) -> Recognition {
     }
 }
 
-// CTC has no position for a token made entirely of diacritics. Keep it on
-// the nearest preceding row only when all timed words align with the text.
-fn preserve_unaligned_marks(text: &str, words: &mut [Word]) {
-    if words.is_empty() || text.split_whitespace().count() <= words.len() {
+// CTC may omit standalone marks or the decoder's replacement character.
+// Only restore display text when the entire sequence agrees with the alignment.
+fn preserve_display_text(text: &str, words: &mut [Word]) {
+    if words.is_empty()
+        || (!text.contains(char::REPLACEMENT_CHARACTER)
+            && text.split_whitespace().count() <= words.len())
+    {
         return;
     }
     let mut extras = Vec::new();
+    let mut replacements = Vec::new();
     let mut next = 0;
     for token in text.split_whitespace() {
-        if words.get(next).is_some_and(|w| w.text == token) {
-            next += 1;
-        } else if token
-            .chars()
-            .all(|ch| matches!(ch, '\u{064b}'..='\u{0652}' | '\u{0670}'))
-        {
-            extras.push((next, token));
-        } else {
+        if let Some(word) = words.get(next) {
+            if token == word.text {
+                next += 1;
+                continue;
+            }
+            if token
+                .chars()
+                .filter(|&ch| ch != char::REPLACEMENT_CHARACTER)
+                .eq(word.text.chars())
+            {
+                replacements.push((next, token));
+                next += 1;
+                continue;
+            }
+        }
+        if !token.chars().all(|ch| {
+            matches!(
+                ch,
+                '\u{064b}'..='\u{0652}' | '\u{0670}' | char::REPLACEMENT_CHARACTER
+            )
+        }) {
             return;
         }
+        extras.push((next, token));
     }
     if next != words.len() {
         return;
+    }
+    for (index, token) in replacements {
+        token.clone_into(&mut words[index].text);
     }
     let mut prefix = String::new();
     for (index, mark) in extras {
@@ -1200,6 +1221,32 @@ mod tests {
         assert_eq!(words[4].end, 2.5);
         assert!(words.iter().all(|w| w.start < w.end));
         assert!(words.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    }
+
+    #[test]
+    fn replacement_character_survives_only_on_an_otherwise_matching_alignment() {
+        let aligned = |text: &str| {
+            recognition(Transcript {
+                text: text.into(),
+                words: ["يرْجِنْ", "الْفِرْجِنْ"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, word)| transcribe_cpp::Word {
+                        text: word.into(),
+                        t0_ms: i as i64 * 100,
+                        t1_ms: i as i64 * 100 + 90,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        let result = aligned("�يرْجِنْ الْفِرْجِنْ");
+        let words = &result.utterances[0].words;
+        assert_eq!(words[0].text, "�يرْجِنْ");
+        assert_eq!(words[0].end, 0.09);
+        let mismatch = aligned("�يرْجِنْ شيء");
+        assert_eq!(mismatch.utterances[0].words[0].text, "يرْجِنْ");
     }
 
     #[test]
