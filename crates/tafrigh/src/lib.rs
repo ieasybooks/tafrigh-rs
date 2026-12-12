@@ -20,10 +20,11 @@
 //!
 //! ```no_run
 //! # async fn demo(recognizer: impl tafrigh::ChunkRecognizer + 'static) -> tafrigh::Result<()> {
-//! use tafrigh::segment::silero::{SileroConfig, SileroSegmenter};
+//! use std::time::Duration;
+//! use tafrigh::segment::FixedWindows;
 //! use tafrigh::{ChunkOptions, ChunkedTranscriber, NoProgress, Transcriber};
 //!
-//! let segmenter = SileroSegmenter::new(SileroConfig::default())?;
+//! let segmenter = FixedWindows::new(Duration::from_secs(5))?;
 //! let transcriber = ChunkedTranscriber::new(segmenter, recognizer, ChunkOptions::default())?;
 //! let segments = transcriber.transcribe("lecture.mp3".as_ref(), &NoProgress).await?;
 //! for segment in segments {
