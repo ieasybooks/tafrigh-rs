@@ -137,37 +137,47 @@ impl OutputWriter {
     }
 }
 
-/// The temporary file [`write_atomic`] writes before renaming it to `path`.
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    tmp.into()
-}
-
-/// Writes through a temporary file and renames it, so readers never see partial files.
-fn write_atomic(
+fn stage(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
-) -> Result<()> {
-    let tmp = tmp_path(path);
-    let result = (|| {
-        let file = std::fs::File::create(&tmp)?;
-        let mut out = std::io::BufWriter::new(file);
+) -> Result<tempfile::NamedTempFile> {
+    let create = || -> std::io::Result<_> {
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        let mut out = std::io::BufWriter::new(file.as_file_mut());
         write(&mut out)?;
         out.into_inner()
             .map_err(std::io::IntoInnerError::into_error)?
             .sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    result.map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        Error::io(format!("writing {}", path.display()), err)
-    })
+        Ok(file)
+    };
+    create().map_err(|e| Error::io(format!("writing {}", path.display()), e))
+}
+
+fn write_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<()> {
+    stage(path, write)?
+        .persist(path)
+        .map_err(|e| Error::io(format!("writing {}", path.display()), e.error))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_foreign_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("x.txt.tmp");
+        std::fs::write(&draft, "draft").unwrap();
+        OutputWriter::new()
+            .formats([BuiltinFormat::Txt])
+            .write(dir.path(), "x", &[Segment::new(0., 1., "new")])
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(draft).unwrap(), "draft");
+    }
 
     #[test]
     fn writes_every_target_atomically() {

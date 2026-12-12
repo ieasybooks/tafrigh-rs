@@ -215,7 +215,7 @@ async fn directories_from_later_inputs_are_reserved_before_any_files() {
 
 #[tokio::test]
 async fn side_by_side_preserves_directories_for_every_output_variant() {
-    for directory in ["a.srt", "a.words.srt", "a.uncompacted.srt", "a.srt.tmp"] {
+    for directory in ["a.srt", "a.words.srt", "a.uncompacted.srt"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let input = media(root, "a.mp3", "recording");
