@@ -244,10 +244,17 @@ impl Transcriber for ChunkedTranscriber {
         let resend_gap = self.options.resend_gaps.map(duration_to_samples);
 
         let mut inflight = FuturesUnordered::new();
+        let mut retries = std::collections::VecDeque::new();
         let mut segments: Vec<(usize, Segment)> = Vec::new();
         let mut receiving = true;
         let mut tally = Tally::default();
         let outcome: Result<()> = loop {
+            while inflight.len() < max_in_flight {
+                let Some(again) = retries.pop_front() else {
+                    break;
+                };
+                inflight.push(recognize(self.recognizer.clone(), again));
+            }
             tokio::select! {
                 biased;
                 Some((request, result)) = inflight.next(), if !inflight.is_empty() => {
@@ -277,7 +284,7 @@ impl Transcriber for ChunkedTranscriber {
                                         self.resends(&request, &recognized.segments, min_gap)
                                     {
                                         tally.queued(&again);
-                                        inflight.push(recognize(self.recognizer.clone(), again));
+                                        retries.push_back(again);
                                     }
                                 }
                             }
@@ -1053,6 +1060,46 @@ mod tests {
             && s.end <= META.end
             && (s.end * 1000.).round() > (s.start * 1000.).round()));
         assert!(output.segments.windows(2).all(|w| w[0].end <= w[1].start));
+    }
+
+    #[tokio::test]
+    async fn retry_concurrency_respects_chunk_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Gaps {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for Gaps {
+            async fn recognize(&self, c: &AudioChunk) -> Result<Recognition, BoxError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if c.end - c.start < 2.9 {
+                    let n = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak.fetch_max(n, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return Ok(Recognition::text("middle"));
+                }
+                Ok(Recognition {
+                    utterances: vec![Utterance {
+                        text: "A B C D".into(),
+                        words: vec![
+                            word(0., 0.1, "A"),
+                            word(1., 1.1, "B"),
+                            word(2., 2.1, "C"),
+                            word(2.9, 3., "D"),
+                        ],
+                    }],
+                })
+            }
+        }
+        let rec = Arc::new(Gaps::default());
+        let s = transcribe_gaps(rec.clone()).await;
+        assert_eq!(rec.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(rec.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(s.len(), 7);
     }
 
     const META: ChunkMeta = ChunkMeta {
