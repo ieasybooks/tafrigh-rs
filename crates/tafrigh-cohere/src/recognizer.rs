@@ -318,7 +318,13 @@ impl ChunkRecognizer for CohereRecognizer {
                 result.try_recv().map_err(|_| CohereError::WorkerStopped)?
             }
         };
-        Ok(answer?)
+        let mut recognition = answer?;
+        if self.word_timings {
+            for utterance in &mut recognition.utterances {
+                fit_edge_words(&mut utterance.words, chunk);
+            }
+        }
+        Ok(recognition)
     }
 
     fn word_timings(&self) -> bool {
@@ -340,6 +346,33 @@ impl ChunkRecognizer for CohereRecognizer {
 /// Whole samples in `duration`.
 fn samples_in(duration: Duration) -> usize {
     usize::try_from(duration.as_nanos() / u128::from(SAMPLE_NANOS)).unwrap_or(usize::MAX)
+}
+
+/// The aligner can place a word entirely in the padding. Clamping both ends to the
+/// speech boundary would make that subtitle disappear. Reserve one alignment frame
+/// (10 ms) per word at a crowded edge, keeping the other boundaries in place.
+fn fit_edge_words(words: &mut [Word], chunk: &AudioChunk) {
+    let start = chunk.lead_in;
+    let duration = chunk.end - chunk.start;
+    let end = start + duration;
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        return;
+    };
+    // The subtitle writers round to milliseconds.
+    if duration <= 0.0 || (first.end - start >= 0.001 && end - last.start >= 0.001) {
+        return;
+    }
+    let count = words.len();
+    let frame = 0.010_f64.min(duration / count as f64);
+    let mut earliest = start;
+    for (i, word) in words.iter_mut().enumerate() {
+        let remaining = count - i;
+        let latest_start = end - remaining as f64 * frame;
+        let latest_end = end - (remaining - 1) as f64 * frame;
+        word.start = word.start.max(earliest).min(latest_start);
+        word.end = word.end.max(word.start + frame).min(latest_end);
+        earliest = word.end;
+    }
 }
 
 fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
@@ -901,6 +934,38 @@ mod tests {
         assert_eq!(result.utterances.len(), 1);
         assert_eq!(result.utterances[0].text, "مرحبا بالعالم.");
         assert_eq!(result.utterances[0].words, []);
+    }
+
+    #[test]
+    fn padded_edge_words_keep_a_nonempty_cue_after_removing_padding() {
+        let chunk = AudioChunk {
+            index: 3,
+            start: 20.0,
+            end: 22.0,
+            lead_in: 0.5,
+            samples: vec![],
+        };
+        let word = |start, end| Word {
+            start,
+            end,
+            text: "كلمة".into(),
+            confidence: None,
+        };
+        let mut words = [
+            word(0.32, 0.47),
+            word(0.48, 0.77),
+            word(1.1, 1.3),
+            word(2.2, 2.6),
+            word(2.6, 2.8),
+        ];
+        fit_edge_words(&mut words, &chunk);
+        assert_eq!(words[0].start, 0.5);
+        assert_eq!(words[1].end, 0.77);
+        assert_eq!(words[2], word(1.1, 1.3));
+        assert_eq!(words[3].start, 2.2);
+        assert_eq!(words[4].end, 2.5);
+        assert!(words.iter().all(|w| w.start < w.end));
+        assert!(words.windows(2).all(|pair| pair[0].end <= pair[1].start));
     }
 
     #[test]

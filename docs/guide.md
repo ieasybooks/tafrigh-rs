@@ -107,7 +107,7 @@ tafrigh lecture.mp3 --transcriber cohere --model v2-q8_0 -f srt --words
 tafrigh lecture.mp3 --transcriber cohere --model v2-nano-q4_k_m -f words-json
 ```
 
-Alignment takes extra time. It runs only when you request a word format, so `-f all` alone skips it. With timings enabled, the ordinary subtitle cue for each aligned chunk starts at its first word and ends at its last. Times are estimates. Cohere does not report word confidence. For a local GGUF, tafrigh checks the model's timing support when it loads the file.
+Alignment takes extra time. It runs only when you request a word format, so `-f all` alone skips it. With timings enabled, the ordinary subtitle cue for each aligned chunk starts at its first word and ends at its last. Times are estimates. If the model places a word entirely in the padding, tafrigh reserves a 10 ms frame for it at the speech boundary when space allows. Cohere does not report word confidence. For a local GGUF, tafrigh checks the model's timing support when it loads the file.
 
 GPU batches can group chunks differently between runs, which can change a few words. For a repeatable comparison with and without alignment, use `--cohere-batch-size 1` in both runs.
 
