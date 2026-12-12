@@ -5,6 +5,7 @@ mod format;
 mod layout;
 mod sample;
 
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,7 +93,10 @@ impl OutputWriter {
     /// True when all outputs for `id` already exist in `dir`.
     pub fn exists(&self, dir: &Path, id: &str) -> bool {
         let outputs = self.outputs(dir, id);
-        !outputs.is_empty() && outputs.iter().all(|path| path.is_file())
+        !outputs.is_empty()
+            && outputs
+                .iter()
+                .all(|path| path.is_file() && matches!(incomplete(path).try_exists(), Ok(false)))
     }
 
     /// Writes every format for `id` into `dir`, each file atomically.
@@ -100,11 +104,23 @@ impl OutputWriter {
         std::fs::create_dir_all(dir)
             .map_err(|err| Error::io(format!("creating {}", dir.display()), err))?;
         let compacted = compact(segments, self.min_words);
-        let mut files = Vec::new();
+        let files = self.outputs(dir, id);
+        let markers: Vec<_> = files.iter().map(|path| incomplete(path)).collect();
+        for marker in &markers {
+            write_atomic(marker, |_| Ok(()))?;
+        }
+        let mut staged = Vec::new();
         for (path, format, uncompacted) in self.targets(dir, id) {
             let content = if uncompacted { segments } else { &compacted };
-            write_atomic(&path, |out| format.write(content, out))?;
-            files.push(path);
+            staged.push(stage(&path, |out| format.write(content, out))?);
+        }
+        for (temp, path) in staged.into_iter().zip(&files) {
+            temp.persist(path)
+                .map_err(|e| Error::io(format!("writing {}", path.display()), e.error))?;
+        }
+        for marker in markers {
+            std::fs::remove_file(&marker)
+                .map_err(|e| Error::io(format!("finishing {}", marker.display()), e))?;
         }
         Ok(Written {
             files,
@@ -137,6 +153,17 @@ impl OutputWriter {
     }
 }
 
+// Keep the marker name short even for targets near the filesystem name limit.
+fn incomplete(path: &Path) -> PathBuf {
+    use std::fmt::Write as _;
+    let mut name = String::from(".tafrigh-");
+    for byte in Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes()) {
+        write!(name, "{byte:02x}").expect("string");
+    }
+    name.push_str(".incomplete");
+    path.with_file_name(name)
+}
+
 fn stage(
     path: &Path,
     write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
@@ -166,6 +193,40 @@ pub(crate) fn write_atomic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_update_requires_retry() {
+        #[derive(Debug)]
+        struct Broken;
+        impl Format for Broken {
+            fn extension(&self) -> &'static str {
+                "srt"
+            }
+            fn write(&self, _: &[Segment], _: &mut dyn Write) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let ok = OutputWriter::new().formats([BuiltinFormat::Txt, BuiltinFormat::Srt]);
+        ok.write(path, "talk", &[Segment::new(0., 1., "old")])
+            .unwrap();
+        let broken: Arc<dyn Format> = Arc::new(Broken);
+        let writer = OutputWriter::new().formats([BuiltinFormat::Txt.into(), broken]);
+        assert!(
+            writer
+                .write(path, "talk", &[Segment::new(0., 1., "new")])
+                .is_err()
+        );
+        assert!(!ok.exists(path, "talk"));
+        assert_eq!(
+            std::fs::read_to_string(path.join("talk.txt")).unwrap(),
+            "old\n"
+        );
+        ok.write(path, "talk", &[Segment::new(0., 1., "new")])
+            .unwrap();
+        assert!(ok.exists(path, "talk"));
+    }
 
     #[test]
     fn preserve_foreign_temporary_file() {

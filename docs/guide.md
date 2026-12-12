@@ -260,7 +260,7 @@ To retain the flat layout from version 0.0.1, pass `--output-mode flat -o DIR` (
 
 ## Resuming
 
-`--skip-existing` skips an item only when every requested output file exists, including word-level and uncompacted variants. If any requested file is missing, the item is transcribed again and its requested outputs are rewritten. Without `--skip-existing`, existing files at the selected destinations are overwritten. Skipping checks filenames only; it does not verify the source or contents.
+`--skip-existing` skips an item only when every requested output file exists, including word-level and uncompacted variants. If any requested file is missing, the item is transcribed again and its requested outputs are rewritten. Without `--skip-existing`, existing files at the selected destinations are overwritten. An interrupted or failed write leaves hidden `.tafrigh-*.incomplete` markers so the next run retries the affected outputs. Skipping checks filenames and these markers. It does not verify the source or contents.
 
 When resuming, keep the same inputs, order, and output settings. Changes to which colliding inputs are discovered or downloaded can change their numeric suffixes between runs.
 
