@@ -91,6 +91,10 @@ pub enum Error {
         source: BoxError,
     },
 
+    /// The shared transcriber could not be initialized. This stops the entire run.
+    #[error("transcriber setup failed")]
+    Setup(#[source] std::sync::Arc<dyn std::error::Error + Send + Sync>),
+
     /// Options are inconsistent or out of range.
     #[error("invalid configuration: {0}")]
     Config(String),

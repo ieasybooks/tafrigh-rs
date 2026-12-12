@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::FuturesOrdered;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::error::task_result;
@@ -59,16 +60,21 @@ pub struct TafrighBuilder {
     sample: usize,
 }
 
+type PendingBackend = Shared<
+    BoxFuture<'static, Result<Arc<dyn Transcriber>, Arc<dyn std::error::Error + Send + Sync>>>,
+>;
+
 /// A run has exactly one backend. Caption runs never construct or invoke an audio transcriber.
 enum Backend {
     Media(Arc<dyn Transcriber>),
+    Pending(PendingBackend),
     Captions(Arc<dyn CaptionProvider>),
 }
 
 impl std::fmt::Debug for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Media(_) => "Media",
+            Self::Media(_) | Self::Pending(_) => "Media",
             Self::Captions(_) => "Captions",
         })
     }
@@ -230,6 +236,23 @@ impl Tafrigh {
     /// Starts configuring a run with `transcriber` (which may be an `Arc<dyn Transcriber>`).
     pub fn builder(transcriber: impl Transcriber + 'static) -> TafrighBuilder {
         Self::with_backend(Backend::Media(Arc::new(transcriber)))
+    }
+
+    /// Defers transcriber setup until the first item with missing outputs is ready.
+    /// All items share the result, including across concurrent calls to [`Self::run`].
+    pub fn lazy<T, E>(load: impl Future<Output = Result<T, E>> + Send + 'static) -> TafrighBuilder
+    where
+        T: Transcriber + 'static,
+        E: Into<crate::BoxError>,
+    {
+        let pending: PendingBackend = async move {
+            load.await
+                .map(|transcriber| Arc::new(transcriber) as Arc<dyn Transcriber>)
+                .map_err(|error| Arc::from(error.into()))
+        }
+        .boxed()
+        .shared();
+        Self::with_backend(Backend::Pending(pending))
     }
 
     /// Configures a run that retrieves existing captions from URLs through `provider`.
@@ -542,7 +565,8 @@ impl Tafrigh {
                 let segments = provider.fetch(item, &self.ytdlp).await?;
                 return Ok((None, segments, 0));
             }
-            Backend::Media(transcriber) => transcriber,
+            Backend::Media(transcriber) => transcriber.clone(),
+            Backend::Pending(load) => load.clone().await.map_err(Error::Setup)?,
         };
         let path = self.media_path(item, info, events, download).await?;
         let skipped = AtomicUsize::new(0);
@@ -605,7 +629,7 @@ impl Tafrigh {
         };
         let status = match written {
             Ok((segments, outputs)) => ItemStatus::Transcribed { segments, outputs },
-            Err(err @ Error::ToolUnavailable { .. }) => return Err(err),
+            Err(err @ (Error::ToolUnavailable { .. } | Error::Setup(_))) => return Err(err),
             Err(err) => ItemStatus::Failed(Arc::new(err)),
         };
         Ok(ItemReport { item: info, status })

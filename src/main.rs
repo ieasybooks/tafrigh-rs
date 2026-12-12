@@ -79,7 +79,7 @@ fn transcribe(run: Run) -> ExitCode {
     })
 }
 
-async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
+async fn start(run: Run, ui: &Arc<Ui>) -> anyhow::Result<ExitCode> {
     let ytdlp = run.inputs.iter().any(Input::is_url).then_some(&run.ytdlp);
     let builder = match run.backend {
         Backend::Audio(audio_run) => {
@@ -89,11 +89,15 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
             } = *audio_run;
             // Before any model download, so a missing program fails fast.
             setup::check_tools(Some(&audio.decoder), ytdlp).await?;
-            let recognizer = load(recognizer, ui, &mut audio).await?;
-            let segmenter = audio.segmenter.build()?;
-            let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
-                .with_decoder(audio.decoder);
-            Tafrigh::builder(transcriber)
+            let ui = ui.clone();
+            Tafrigh::lazy(async move {
+                let recognizer = load(recognizer, &ui, &mut audio).await?;
+                let segmenter = audio.segmenter.build()?;
+                Ok::<_, anyhow::Error>(
+                    ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
+                        .with_decoder(audio.decoder),
+                )
+            })
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;
@@ -155,13 +159,17 @@ async fn load(
             word_timings,
         } => {
             let model = config.model.clone();
-            let recognizer = download(ui, format!("Cohere Transcribe {model}"), async |progress| {
-                if word_timings {
-                    CohereRecognizer::load_with_word_timings(config, progress).await
-                } else {
-                    CohereRecognizer::load_with_progress(config, progress).await
-                }
-            })
+            let recognizer = download(
+                ui,
+                format!("Cohere Transcribe {model}"),
+                |progress| async move {
+                    if word_timings {
+                        CohereRecognizer::load_with_word_timings(config, progress).await
+                    } else {
+                        CohereRecognizer::load_with_progress(config, progress).await
+                    }
+                },
+            )
             .await?;
             audio.cohere_window(recognizer.is_v2());
             tracing::info!(
@@ -176,7 +184,7 @@ async fn load(
         #[cfg(feature = "audar")]
         Recognizer::Audar(config) => {
             let model = config.model.clone();
-            let recognizer = download(ui, format!("Audar-ASR V1 {model}"), async |progress| {
+            let recognizer = download(ui, format!("Audar-ASR V1 {model}"), |progress| async move {
                 AudarRecognizer::load_with_progress(config, progress).await
             })
             .await?;
@@ -190,7 +198,7 @@ async fn load(
         }
         #[cfg(feature = "tinyasr")]
         Recognizer::Tinyasr(config) => {
-            let recognizer = download(ui, "TinyASR Arabic".into(), async |progress| {
+            let recognizer = download(ui, "TinyASR Arabic".into(), |progress| async move {
                 TinyAsrRecognizer::load_with_progress(config, progress).await
             })
             .await?;
@@ -205,13 +213,17 @@ async fn load(
 
 /// Loads a local model as `what`, downloading it first if needed, with a progress bar.
 #[cfg(any(feature = "cohere", feature = "audar", feature = "tinyasr"))]
-async fn download<R, E: Into<anyhow::Error>>(
+async fn download<R, E: Into<anyhow::Error>, F: Future<Output = Result<R, E>> + Send>(
     ui: &Ui,
     what: String,
-    load: impl AsyncFnOnce(&(dyn Fn(tafrigh::models::DownloadProgress) + Send + Sync)) -> Result<R, E>,
+    load: impl FnOnce(Box<dyn Fn(tafrigh::models::DownloadProgress) + Send + Sync>) -> F,
 ) -> anyhow::Result<R> {
-    let bar = ui.download(what.clone());
-    let loaded = load(&|progress| bar.update(progress.downloaded, progress.total)).await;
+    let bar = Arc::new(ui.download(what.clone()));
+    let updates = bar.clone();
+    let loaded = load(Box::new(move |progress| {
+        updates.update(progress.downloaded, progress.total);
+    }))
+    .await;
     bar.finish();
     loaded
         .map_err(Into::into)

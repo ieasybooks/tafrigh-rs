@@ -1502,3 +1502,35 @@ fn excessive_concurrency_reports_a_usage_error() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("--wit-concurrency"));
 }
+
+#[cfg(feature = "cohere")]
+#[test]
+fn skipped_audio_never_loads_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("ready.wav");
+    let model = dir.path().join("broken.gguf");
+    std::fs::write(&model, b"broken model").unwrap();
+    std::fs::write(&input, b"audio").unwrap();
+    let run = || {
+        command()
+            .arg(&input)
+            .args(["--transcriber", "cohere", "--device", "cpu", "--model"])
+            .arg(&model)
+            .args([
+                "-f",
+                "txt",
+                "--skip-existing",
+                "--output-mode",
+                "side-by-side",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = dir.path().join("ready.txt");
+    std::fs::write(&output, "existing").unwrap();
+    let skipped = run();
+    assert!(skipped.status.success(), "{}", stderr(&skipped));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "existing");
+    std::fs::remove_file(&output).unwrap();
+    assert_eq!(run().status.code(), Some(1));
+}
