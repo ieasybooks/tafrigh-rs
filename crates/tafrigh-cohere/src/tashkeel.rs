@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use tafrigh::models::{DownloadProgress, ModelMetadata, cache_lock, download};
+use tafrigh::models::{CacheEntry, DownloadProgress, ModelMetadata, download, file_sha256};
 
 use crate::{CohereError, ModelVariant};
 
@@ -16,6 +16,7 @@ pub(crate) struct Layout {
     pub(crate) source: ModelMetadata,
     filename: &'static str,
     size: u64,
+    sha256: &'static str,
     table: &'static [u8],
 }
 
@@ -27,6 +28,7 @@ pub(crate) const FULL: Layout = Layout {
     },
     filename: "cohere-speech-tashkeel-3-BF16.gguf",
     size: 4_343_263_360,
+    sha256: "b6b0d60791314da80a240da14feaa37aa03043bf71e7af4627224386f4f111c9",
     table: include_bytes!("../tashkeel/full.gz"),
 };
 
@@ -38,6 +40,7 @@ pub(crate) const NANO: Layout = Layout {
     },
     filename: "cohere-speech-tashkeel-3-nano-BF16.gguf",
     size: 941_902_624,
+    sha256: "35e773b36d8da38d10abd8078b297ab6b8f874870fbff12bb53c0bf23d87364c",
     table: include_bytes!("../tashkeel/nano.gz"),
 };
 
@@ -53,7 +56,17 @@ pub(crate) async fn resolve(
         _ => unreachable!("only Tashkeel models require conversion"),
     };
     let destination = folder.join(layout.filename);
-    let Some(guard) = cache_lock(folder, layout.filename, layout.size).await? else {
+    let revision = format!("{}#{}", base_url, layout.source.sha256);
+    let entry = CacheEntry {
+        file: ModelMetadata {
+            filename: layout.filename,
+            size: layout.size,
+            sha256: layout.sha256,
+        },
+        source: revision,
+        conversion: Some("namaa-gguf-v1"),
+    };
+    let Some(guard) = entry.acquire(folder).await? else {
         return Ok(destination);
     };
     // A private staging directory ensures we only use freshly verified source bytes
@@ -61,8 +74,8 @@ pub(crate) async fn resolve(
     let staging = tempfile::tempdir_in(folder)?;
     let source = download(staging.path(), layout.source, base_url, progress).await?;
     tracing::info!(%variant, "converting NAMAA weights to GGUF");
+    let folder = folder.to_owned();
     tokio::task::spawn_blocking(move || {
-        let _guard = guard;
         let output = staging.path().join(layout.filename);
         let mut writer = BufWriter::new(File::create(&output)?);
         convert(&layout, &mut File::open(source)?, &mut writer)?;
@@ -71,8 +84,10 @@ pub(crate) async fn resolve(
         if output.metadata()?.len() != layout.size {
             return Err(io::Error::other("incorrect Tashkeel GGUF size").into());
         }
-        std::fs::rename(output, &destination)?;
-        Ok(destination)
+        if file_sha256(&output)? != layout.sha256 {
+            return Err(io::Error::other("incorrect Tashkeel GGUF digest").into());
+        }
+        Ok(entry.publish(&folder, &output, guard)?)
     })
     .await?
 }

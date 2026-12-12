@@ -66,6 +66,8 @@ The error rates come from transcribe.cpp's [model page](https://github.com/handy
 
 transcribe.cpp's [V2 model page](https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/cohere-transcribe-2.0.md) reports 9.19% WER on FLEURS Arabic for `v2-q8_0`, and every full-size V2 precision within 0.03 points of BF16 on LibriSpeech. On 100 Arabic lectures, khutbas and Quran lessons, `v2-bf16` made fewer errors on the Quran verses quoted in them than `bf16` (4.2% against 5.9% of words) and wrote fewer repetition loops. On an RTX 4070 with GPU batch 32, the whole CLI took 13 s per hour of that audio with `v2-bf16` and 12 s with `bf16`. V2 also knows other languages, but tafrigh only offers `ar` and `en`.
 
+Set `TAFRIGH_VERIFY_MODELS=1` to hash cached named models before use, including converted NAMAA GGUF files. A mismatch triggers a fresh download or conversion. This requires network access for repairs. New cache entries record their source revision, digest and conversion version in an adjacent `.tafrigh.json` file. Changed pins trigger a refresh even without the setting. Older caches without this record retain the offline size check by default. Explicit local model paths remain under your control.
+
 Models are kept in `tafrigh/models` in the user cache folder: `$XDG_CACHE_HOME` or `~/.cache` on Linux, and `~/Library/Caches` on macOS. Use `--model-dir` to keep them elsewhere, or pass a local `.gguf` file to `--model`.
 
 ### Arabic with tashkeel
@@ -136,7 +138,7 @@ tafrigh lecture.mp3 --transcriber audar --model flash-q8_0 --vad firered
 
 ### Audar model files
 
-Named variants download the official decoder and matching BF16 `mmproj` encoder on first use. The default is `turbo-q8_0`. Turbo is pinned to revision `371428bea487c7aec82b27dc21f8d4324002e98e` of [audarai/Audar-ASR-V1-Turbo](https://huggingface.co/audarai/Audar-ASR-V1-Turbo), and Flash to `54274d39245beba38f30048128e231d4176bd91d` of [audarai/Audar-ASR-V1-Flash](https://huggingface.co/audarai/Audar-ASR-V1-Flash). Downloads check the pinned byte length and SHA-256 before publishing a cache file. Cached files of the expected size are reused without rehashing.
+Named variants download the official decoder and matching BF16 `mmproj` encoder on first use. The default is `turbo-q8_0`. Turbo is pinned to revision `371428bea487c7aec82b27dc21f8d4324002e98e` of [audarai/Audar-ASR-V1-Turbo](https://huggingface.co/audarai/Audar-ASR-V1-Turbo), and Flash to `54274d39245beba38f30048128e231d4176bd91d` of [audarai/Audar-ASR-V1-Flash](https://huggingface.co/audarai/Audar-ASR-V1-Flash). Downloads check the pinned byte length and SHA-256 before publishing a cache file. By default, cache hits reuse the size and revision checks described above.
 
 | Variant | Decoder | Required BF16 encoder | Total download |
 | --- | ---: | ---: | ---: |
