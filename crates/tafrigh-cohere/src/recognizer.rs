@@ -424,7 +424,7 @@ fn recognition(transcript: Transcript) -> Recognition {
         return Recognition::default();
     }
     // Keep times relative to the padded audio. The chunked transcriber maps them to the file.
-    let words = transcript
+    let mut words: Vec<Word> = transcript
         .words
         .into_iter()
         .filter(|word| word.t0_ms >= 0 && word.t1_ms >= word.t0_ms && !word.text.trim().is_empty())
@@ -435,12 +435,49 @@ fn recognition(transcript: Transcript) -> Recognition {
             confidence: None,
         })
         .collect();
+    preserve_unaligned_marks(text, &mut words);
     Recognition {
         utterances: vec![Utterance {
             text: text.into(),
             words,
         }],
     }
+}
+
+// CTC has no position for a token made entirely of diacritics. Keep it on
+// the nearest preceding row only when all timed words align with the text.
+fn preserve_unaligned_marks(text: &str, words: &mut [Word]) {
+    if words.is_empty() || text.split_whitespace().count() <= words.len() {
+        return;
+    }
+    let mut extras = Vec::new();
+    let mut next = 0;
+    for token in text.split_whitespace() {
+        if words.get(next).is_some_and(|w| w.text == token) {
+            next += 1;
+        } else if token
+            .chars()
+            .all(|ch| matches!(ch, '\u{064b}'..='\u{0652}' | '\u{0670}'))
+        {
+            extras.push((next, token));
+        } else {
+            return;
+        }
+    }
+    if next != words.len() {
+        return;
+    }
+    let mut prefix = String::new();
+    for (index, mark) in extras {
+        if index == 0 {
+            prefix.push_str(mark);
+            prefix.push(' ');
+        } else {
+            words[index - 1].text.push(' ');
+            words[index - 1].text.push_str(mark);
+        }
+    }
+    words[0].text.insert_str(0, &prefix);
 }
 
 async fn collect_batch(
@@ -975,6 +1012,37 @@ mod tests {
         assert_eq!(words[4].end, 2.5);
         assert!(words.iter().all(|w| w.start < w.end));
         assert!(words.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    }
+
+    #[test]
+    fn standalone_marks_keep_text_without_inventing_times() {
+        let original = "كَتَا كَرْ َ الْ َا";
+        let transcript = Transcript {
+            text: original.into(),
+            words: ["كَتَا", "كَرْ", "الْ", "َا"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, word)| transcribe_cpp::Word {
+                    text: word.into(),
+                    t0_ms: i as i64 * 100,
+                    t1_ms: i as i64 * 100 + 90,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let result = recognition(transcript);
+        let u = &result.utterances[0];
+        assert_eq!(u.words.len(), 4);
+        assert_eq!(
+            u.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            original
+        );
+        assert_eq!(u.words[1].end, 0.19);
     }
 
     #[test]

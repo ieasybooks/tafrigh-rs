@@ -115,7 +115,7 @@ async fn check_words(config: CohereConfig, diacritics: bool) {
             utterance
                 .words
                 .iter()
-                .map(|w| w.text.as_str())
+                .flat_map(|w| w.text.split_whitespace())
                 .eq(utterance.text.split_whitespace())
         );
     }
