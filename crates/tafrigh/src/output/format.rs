@@ -286,7 +286,13 @@ fn write_vtt<'a>(
             "{} --> {}\n{}\n",
             vtt_timestamp(start),
             vtt_timestamp(end),
-            text
+            text.split(['\n', '\r'])
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
         )?;
     }
     Ok(())
@@ -327,6 +333,13 @@ mod tests {
         let mut out = Vec::new();
         format.write(segments, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn vtt_quotes_literal_cue_text() {
+        let cue = Segment::new(0., 3., "a --> b & <tag>\n\nnext");
+        let s = render(BuiltinFormat::Vtt, &[cue]);
+        assert!(s.contains("a --&gt; b &amp; &lt;tag&gt;\nnext"), "{s}");
     }
 
     #[test]
