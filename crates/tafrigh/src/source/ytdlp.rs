@@ -1,7 +1,6 @@
+use crate::files;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,12 +17,7 @@ struct DownloadCache(PathBuf);
 impl DownloadCache {
     fn new(dir: &Path, url: &str, args: &[String]) -> Self {
         let key = Sha256::digest(serde_json::to_vec(&(url, args)).expect("string array"));
-        let mut name = String::from(".tafrigh-");
-        for byte in key {
-            write!(name, "{byte:02x}").expect("string");
-        }
-        name.push_str(".download");
-        Self(dir.join(name))
+        Self(dir.join(format!(".tafrigh-{}.download", files::hex(&key))))
     }
 
     async fn lookup(&self) -> Option<PathBuf> {
@@ -40,11 +34,11 @@ impl DownloadCache {
     async fn record(&self, path: &Path) {
         let store = async {
             let digest = audio_hash(path).await?;
-            let mut file =
-                tempfile::NamedTempFile::new_in(self.0.parent().expect("cache directory"))?;
-            serde_json::to_writer(&mut file, &(path.canonicalize()?, digest))?;
-            file.persist(&self.0)?;
-            Ok::<_, std::io::Error>(())
+            let path = path.canonicalize()?;
+            files::write_atomic(&self.0, |out| {
+                Ok(serde_json::to_writer(out, &(path, digest))?)
+            })
+            .map_err(std::io::Error::other)
         };
         if let Err(error) = store.await {
             tracing::warn!(%error, "could not cache downloaded audio");
@@ -54,21 +48,7 @@ impl DownloadCache {
 
 async fn audio_hash(path: &Path) -> std::io::Result<[u8; 32]> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let mut hash = Sha256::new();
-        let mut input = BufReader::new(std::fs::File::open(path)?);
-        loop {
-            let buf = input.fill_buf()?;
-            if buf.is_empty() {
-                break;
-            }
-            hash.update(buf);
-            let n = buf.len();
-            input.consume(n);
-        }
-        Ok(hash.finalize().into())
-    })
-    .await?
+    tokio::task::spawn_blocking(move || files::digest(&path)).await?
 }
 
 fn publish_download(source: &Path, target: &Path) -> Result<PathBuf> {
@@ -231,9 +211,7 @@ impl YtDlp {
                 .await
                 .map_err(|e| Error::io(format!("creating {}", directory.display()), e))?;
             let path = directory.join(format!("{id}.info.json"));
-            crate::output::write_atomic(&path, |sink| {
-                Ok(serde_json::to_writer_pretty(sink, &info)?)
-            })?;
+            files::write_atomic(&path, |sink| Ok(serde_json::to_writer_pretty(sink, &info)?))?;
         }
 
         let mut entries = Vec::new();

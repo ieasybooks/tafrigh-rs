@@ -12,6 +12,13 @@ pub const TURBO_REVISION: &str = "371428bea487c7aec82b27dc21f8d4324002e98e";
 /// Immutable official Flash model revision.
 pub const FLASH_REVISION: &str = "54274d39245beba38f30048128e231d4176bd91d";
 
+struct Tier {
+    repository: &'static str,
+    revision: &'static str,
+    folder: &'static str,
+    mmproj: ModelMetadata,
+}
+
 /// Official Audar-ASR V1 decoder variants, each paired with its tier's BF16 audio encoder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelVariant {
@@ -53,26 +60,39 @@ impl ModelVariant {
         }
     }
 
+    fn tier(self) -> Tier {
+        match self {
+            Self::TurboBf16 | Self::TurboQ8 | Self::TurboQ4KM => Tier {
+                repository: "audarai/Audar-ASR-V1-Turbo",
+                revision: TURBO_REVISION,
+                folder: "audar-asr-v1-turbo",
+                mmproj: ModelMetadata {
+                    filename: "mmproj-Audar-ASR-V1-Turbo.gguf",
+                    sha256: "190459e806938175711779847eb62ea609cd78b8d2ec06fb96a94d69ab37a9be",
+                    size: 641_773_856,
+                },
+            },
+            Self::FlashBf16 | Self::FlashQ8 | Self::FlashQ4KM => Tier {
+                repository: "audarai/Audar-ASR-V1-Flash",
+                revision: FLASH_REVISION,
+                folder: "audar-asr-v1-flash",
+                mmproj: ModelMetadata {
+                    filename: "mmproj-Audar-ASR-V1-Flash.gguf",
+                    sha256: "73f06fc82a009b4a9d6c825782a3676cb553402b3a5ecc27ae77a92caa6b7fa9",
+                    size: 378_575_424,
+                },
+            },
+        }
+    }
+
     /// Official model repository.
     pub fn repository(self) -> &'static str {
-        if self.is_turbo() {
-            "audarai/Audar-ASR-V1-Turbo"
-        } else {
-            "audarai/Audar-ASR-V1-Flash"
-        }
+        self.tier().repository
     }
 
     /// Pinned repository revision for both files.
     pub fn revision(self) -> &'static str {
-        if self.is_turbo() {
-            TURBO_REVISION
-        } else {
-            FLASH_REVISION
-        }
-    }
-
-    fn is_turbo(self) -> bool {
-        matches!(self, Self::TurboBf16 | Self::TurboQ8 | Self::TurboQ4KM)
+        self.tier().revision
     }
 
     /// Expected decoder length and SHA-256 from the official Git LFS pointer.
@@ -113,19 +133,7 @@ impl ModelVariant {
 
     /// Required BF16 audio encoder, shared by every decoder precision of this tier.
     pub fn mmproj_metadata(self) -> ModelMetadata {
-        if self.is_turbo() {
-            ModelMetadata {
-                filename: "mmproj-Audar-ASR-V1-Turbo.gguf",
-                sha256: "190459e806938175711779847eb62ea609cd78b8d2ec06fb96a94d69ab37a9be",
-                size: 641_773_856,
-            }
-        } else {
-            ModelMetadata {
-                filename: "mmproj-Audar-ASR-V1-Flash.gguf",
-                sha256: "73f06fc82a009b4a9d6c825782a3676cb553402b3a5ecc27ae77a92caa6b7fa9",
-                size: 378_575_424,
-            }
-        }
+        self.tier().mmproj
     }
 }
 
@@ -209,16 +217,11 @@ impl ModelSource {
                 mmproj: mmproj.clone(),
             }),
             Self::Variant(variant) => {
-                let folder = if variant.is_turbo() {
-                    "audar-asr-v1-turbo"
-                } else {
-                    "audar-asr-v1-flash"
-                };
-                let directory = model_folder(model_dir, folder)?;
-                let base = hugging_face(variant.repository(), variant.revision());
+                let tier = variant.tier();
+                let directory = model_folder(model_dir, tier.folder)?;
+                let base = hugging_face(tier.repository, tier.revision);
                 let decoder = download(&directory, variant.metadata(), &base, progress).await?;
-                let mmproj =
-                    download(&directory, variant.mmproj_metadata(), &base, progress).await?;
+                let mmproj = download(&directory, tier.mmproj, &base, progress).await?;
                 Ok(ModelFiles { decoder, mmproj })
             }
         }
@@ -243,7 +246,7 @@ mod tests {
             }
             assert_eq!(
                 variant.mmproj_metadata().filename.contains("Turbo"),
-                variant.is_turbo()
+                variant.name().starts_with("turbo-")
             );
         }
         for invalid in ["q8_0", "turbo-q3", "flash-f16"] {

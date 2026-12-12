@@ -45,9 +45,20 @@ impl Padding {
     /// Returns the padded samples and the lead-in duration in seconds. `seed` makes the noise
     /// reproducible.
     pub fn apply(&self, samples: &[i16], seed: u64) -> (Vec<i16>, f64) {
-        let pad = duration_to_samples(self.length);
+        let (out, lead) = self.apply_samples(samples, seed);
+        (out, samples_to_seconds(lead))
+    }
+
+    /// Number of whole samples added on each side.
+    pub(crate) fn samples_per_side(self) -> usize {
+        duration_to_samples(self.length)
+    }
+
+    /// Keep sample coordinates exact when slicing audio for gap resends.
+    pub(crate) fn apply_samples(self, samples: &[i16], seed: u64) -> (Vec<i16>, usize) {
+        let pad = self.samples_per_side();
         if pad == 0 {
-            return (samples.to_vec(), 0.0);
+            return (samples.to_vec(), 0);
         }
         let mut out = Vec::with_capacity(samples.len() + 2 * pad);
         let fill = |out: &mut Vec<i16>, rng: &mut SmallRng| match self.fill {
@@ -62,7 +73,7 @@ impl Padding {
         fill(&mut out, &mut rng);
         out.extend_from_slice(samples);
         fill(&mut out, &mut rng);
-        (out, samples_to_seconds(pad))
+        (out, pad)
     }
 }
 

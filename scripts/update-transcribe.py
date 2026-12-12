@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 from fetch import verified_crate
+from managed import apply_patch, replace_pin, update_files
 
 
 REPOSITORY = "https://github.com/handy-computer/transcribe.cpp"
@@ -129,21 +130,6 @@ def copied_bindings(safe, raw):
     return {name: text.encode() for name, text in files.items()}
 
 
-def validate_patches(crate, metadata, raw):
-    for entry in metadata["patches"]:
-        patch = crate / "native" / entry["patch"]
-        text = patch.read_text(encoding="utf-8")
-        headers = [line for line in text.splitlines() if line.startswith(("--- ", "+++ "))]
-        if headers != [f"--- a/{entry['path']}", f"+++ b/{entry['path']}"]:
-            raise ValueError(f"patch target disagrees with upstream.json: {patch.name}")
-        # The bundled archive stays byte-for-byte intact; only temporary source
-        # is patched here. Cargo applies these same patches through diffy.
-        subprocess.run(["git", "apply", "--check", "--whitespace=nowarn", "-"],
-                       input=text, encoding="utf-8", cwd=raw, check=True)
-        subprocess.run(["git", "apply", "--whitespace=nowarn", "-"],
-                       input=text, encoding="utf-8", cwd=raw, check=True)
-
-
 def generate(crate, version, work):
     metadata = json.loads((crate / "native/upstream.json").read_text(encoding="utf-8"))
     safe, safe_manifest, _, safe_entry = verified_crate("transcribe-cpp", version, work, REPOSITORY)
@@ -164,11 +150,12 @@ def generate(crate, version, work):
             raise ValueError("the checked-in pin disagrees with crates.io; inspect before regenerating")
     files = copied_bindings(safe, raw)
     # The bindings import the published types crate rather than a copy; keep its pin in step.
-    files["Cargo.toml"] = re.sub(
+    files["Cargo.toml"] = replace_pin(
         r'(?m)^transcribe-cpp-types = "=[0-9.]+"$', f'transcribe-cpp-types = "={version}"',
-        (crate / "Cargo.toml").read_text(encoding="utf-8"),
+        (crate / "Cargo.toml").read_text(encoding="utf-8"), "transcribe-cpp-types",
     ).encode()
-    validate_patches(crate, metadata, raw)
+    for entry in metadata["patches"]:
+        apply_patch(crate, entry, raw)
     metadata.update(version=version, commit=raw_commit, archive=f"transcribe-cpp-sys-{version}.crate",
                     url=raw_url, sha256=raw_hash, bindings_archive_sha256=safe_hash)
     files["native/upstream.json"] = (json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").encode()
@@ -213,23 +200,11 @@ def main():
     removed = {p.relative_to(crate).as_posix() for p in (crate / "src").rglob("*") if p.is_file()} - files.keys()
     if old["archive"] != f"transcribe-cpp-sys-{args.version}.crate":
         removed.add("native/" + old["archive"])
-    changed = [name for name, data in files.items() if not (crate / name).exists() or (crate / name).read_bytes() != data]
-    for name in sorted(set(changed) | removed):
-        print(name)
+    update_files(crate, files, removed, args.check)
     if args.check:
-        if changed or removed:
-            raise SystemExit("regeneration differs; no files changed")
         print(f"Verified {len(files)} generated files byte-for-byte, including the unchanged native archive.")
-        return
-    # All downloads, identities, transformations, and native patches have passed
-    # before any managed file in the checkout is changed.
-    for name in sorted(removed):
-        (crate / name).unlink()
-    for name in changed:
-        path = crate / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(files[name])
-    print(f"Refreshed native {args.version}; review dependencies and patches, then run the documented checks.")
+    else:
+        print(f"Refreshed native {args.version}; review dependencies and patches, then run the documented checks.")
 
 
 if __name__ == "__main__":

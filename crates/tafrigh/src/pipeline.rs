@@ -470,16 +470,10 @@ impl Tafrigh {
         turn.started.fire();
 
         let link = item.link.clone();
-        let outcome = match destination {
-            Destination::Unusable(error) => Outcome::Failed(error),
-            Destination::Planned(target) if self.skip_existing && target.exists(&self.output) => {
-                Outcome::Skipped
-            }
-            destination => self
-                .work(item, &info, destination, download, &turn.sent, run)
-                .await
-                .unwrap_or_else(Outcome::Failed),
-        };
+        let outcome = self
+            .work(item, &info, destination, download, &turn.sent, run)
+            .await
+            .unwrap_or_else(Outcome::Failed);
         // Also when it failed before sending everything, or did not transcribe at all.
         turn.sent.fire();
         drop(slot);
@@ -511,28 +505,26 @@ impl Tafrigh {
                     .await?;
                 let target = run.layout.lock().unwrap().downloaded(&path)?;
                 item.media = Media::File(path);
-                if self.skip_existing && target.exists(&self.output) {
-                    return Ok(Outcome::Skipped);
-                }
                 target
             }
             Destination::Unusable(err) => return Err(err),
         };
-        let (media, segments, skipped) = self
-            .transcribe_item(&item, info, run.events, download, sent)
-            .await?;
-        Ok(Outcome::Transcribed(Transcript {
-            target,
-            media,
-            skipped,
-            segments,
-        }))
+        if self.complete(&target) {
+            return Ok(Outcome::Skipped);
+        }
+        self.transcribe_item(&item, info, run.events, download, sent, target)
+            .await
+            .map(Outcome::Transcribed)
+    }
+
+    fn complete(&self, target: &Target) -> bool {
+        self.skip_existing && target.exists(&self.output)
     }
 
     /// Starts downloading a remote item ahead of its turn, unless it will not be transcribed.
     fn prefetch(&self, item: &MediaItem, destination: &Destination) -> Option<PrefetchedDownload> {
         let needed = match destination {
-            Destination::Planned(target) => !(self.skip_existing && target.exists(&self.output)),
+            Destination::Planned(target) => !self.complete(target),
             Destination::AfterDownload => true,
             Destination::Unusable(_) => false,
         };
@@ -558,12 +550,18 @@ impl Tafrigh {
         events: &dyn Progress<Event>,
         download: Option<PrefetchedDownload>,
         sent: &Signal,
-    ) -> Result<(Option<PathBuf>, Vec<Segment>, usize)> {
+        target: Target,
+    ) -> Result<Transcript> {
         let transcriber = match &self.backend {
             Backend::Captions(provider) => {
                 events.report(Event::FetchingCaptions { item: info.clone() });
                 let segments = provider.fetch(item, &self.ytdlp).await?;
-                return Ok((None, segments, 0));
+                return Ok(Transcript {
+                    target,
+                    media: None,
+                    skipped: 0,
+                    segments,
+                });
             }
             Backend::Media(transcriber) => transcriber.clone(),
             Backend::Pending(load) => load.clone().await.map_err(Error::Setup)?,
@@ -583,7 +581,12 @@ impl Tafrigh {
             });
         };
         let segments = transcriber.transcribe(&path, &progress).await?;
-        Ok((Some(path), segments, skipped.into_inner()))
+        Ok(Transcript {
+            target,
+            media: Some(path),
+            skipped: skipped.into_inner(),
+            segments,
+        })
     }
 
     async fn media_path(

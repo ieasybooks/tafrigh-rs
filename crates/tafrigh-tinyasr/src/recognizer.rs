@@ -65,9 +65,7 @@ impl TinyAsrRecognizer {
         .await?
         .map_err(TinyAsrError::Load)?;
         let threads = match config.threads {
-            0 => std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .min(MAX_THREADS),
+            0 => tafrigh::models::available_threads(),
             threads => threads,
         };
         Ok(Self {

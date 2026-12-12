@@ -22,6 +22,9 @@ use crate::{BoxError, Result, Segment, Word};
 pub trait Transcriber: Send + Sync {
     /// Transcribes `media`, reporting progress along the way. Segments are in time order.
     ///
+    /// Report [`TranscribeEvent::ChunkSkipped`] for each chunk that failed without
+    /// aborting the file so the pipeline can mark its outputs incomplete.
+    ///
     /// The pipeline starts decoding the next item when this reports
     /// [`TranscribeEvent::Segmented`], so an implementation that never reports it processes
     /// items one at a time.

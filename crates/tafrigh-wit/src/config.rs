@@ -130,7 +130,8 @@ impl WitConfig {
             .min(self.request_timeout)
     }
 
-    pub(crate) fn request_interval(&self) -> Result<Duration, WitError> {
+    /// Minimum time between request starts on each token, if representable.
+    pub fn request_interval(&self) -> Result<Duration, WitError> {
         Duration::try_from_secs_f64(1.0 / self.requests_per_second).map_err(|_| {
             WitError::Config("the request rate is too small to represent an interval".into())
         })
@@ -138,6 +139,10 @@ impl WitConfig {
 
     /// Checks settings before starting any requests or allocating scheduler permits.
     pub fn validate(&self) -> Result<(), WitError> {
+        self.schedule().map(|_| ())
+    }
+
+    pub(crate) fn schedule(&self) -> Result<crate::scheduler::Schedule, WitError> {
         let fail = |message: &str| Err(WitError::Config(message.to_owned()));
         if self.tokens.is_empty() {
             return fail("at least one Wit client access token is required");
@@ -145,22 +150,14 @@ impl WitConfig {
         if !(self.requests_per_second.is_finite() && self.requests_per_second > 0.0) {
             return fail("requests per second must be positive");
         }
-        self.request_interval()?;
+        let interval = self.request_interval()?;
         if self.max_in_flight_per_token == 0 || self.max_attempts == 0 {
             return fail("in-flight requests and attempts must be at least 1");
-        }
-        if self
-            .tokens
-            .len()
-            .checked_mul(self.max_in_flight_per_token)
-            .is_none_or(|total| total > tokio::sync::Semaphore::MAX_PERMITS)
-        {
-            return fail("total concurrency exceeds the scheduler capacity");
         }
         if self.audio_limit().is_zero() {
             return fail("the maximum audio per request must be positive");
         }
-        Ok(())
+        crate::scheduler::Schedule::new(self.tokens.len(), self.max_in_flight_per_token, interval)
     }
 }
 

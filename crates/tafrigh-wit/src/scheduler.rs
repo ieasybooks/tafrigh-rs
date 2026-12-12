@@ -14,6 +14,35 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Schedule {
+    tokens: usize,
+    per_token: usize,
+    interval: Duration,
+    max: usize,
+}
+
+impl Schedule {
+    pub(crate) fn new(
+        tokens: usize,
+        per_token: usize,
+        interval: Duration,
+    ) -> Result<Self, crate::WitError> {
+        let max = tokens
+            .checked_mul(per_token)
+            .filter(|&total| total <= Semaphore::MAX_PERMITS)
+            .ok_or_else(|| {
+                crate::WitError::Config("total concurrency exceeds the scheduler capacity".into())
+            })?;
+        Ok(Self {
+            tokens,
+            per_token,
+            interval,
+            max,
+        })
+    }
+}
+
 pub(crate) struct Scheduler {
     /// One permit per request booked or being sent, up to the limit.
     permits: Semaphore,
@@ -67,9 +96,14 @@ enum Start {
 }
 
 impl Scheduler {
-    pub fn new(tokens: usize, per_token: usize, interval: Duration) -> Self {
+    pub fn new(schedule: Schedule) -> Self {
+        let Schedule {
+            tokens,
+            per_token,
+            interval,
+            max,
+        } = schedule;
         let now = Instant::now();
-        let max = tokens * per_token;
         Self {
             permits: Semaphore::new(max),
             state: Mutex::new(State {
@@ -94,6 +128,10 @@ impl Scheduler {
             per_token,
             interval,
         }
+    }
+
+    pub fn max_in_flight(&self) -> usize {
+        self.lock().limit.max
     }
 
     /// Waits for a token that may start a request now.
@@ -343,6 +381,10 @@ mod tests {
 
     use super::*;
 
+    fn scheduler(tokens: usize, per_token: usize, interval: Duration) -> Scheduler {
+        Scheduler::new(Schedule::new(tokens, per_token, interval).unwrap())
+    }
+
     /// Books `count` requests that wait for their start; resolves to each one's token and start
     /// in milliseconds after `t0`, in start order.
     fn waiting(
@@ -371,7 +413,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn spaces_starts_per_token_and_balances() {
-        let scheduler = Scheduler::new(2, 4, Duration::from_secs(1));
+        let scheduler = scheduler(2, 4, Duration::from_secs(1));
         let t0 = Instant::now();
         let mut starts = Vec::new();
         for _ in 0..6 {
@@ -387,7 +429,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn holds_one_token_or_all() {
-        let scheduler = Scheduler::new(2, 4, Duration::ZERO);
+        let scheduler = scheduler(2, 4, Duration::ZERO);
         let t0 = Instant::now();
         scheduler.hold(0, Duration::from_secs(3));
         let slot = scheduler.acquire().await;
@@ -405,7 +447,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn caps_in_flight_per_token() {
-        let scheduler = Scheduler::new(1, 2, Duration::ZERO);
+        let scheduler = scheduler(1, 2, Duration::ZERO);
         let a = scheduler.acquire().await;
         let _b = scheduler.acquire().await;
         let third = tokio::time::timeout(Duration::from_secs(5), scheduler.acquire()).await;
@@ -416,7 +458,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn holds_reach_requests_already_waiting() {
-        let scheduler = Arc::new(Scheduler::new(1, 4, Duration::from_secs(1)));
+        let scheduler = Arc::new(scheduler(1, 4, Duration::from_secs(1)));
         let t0 = Instant::now();
         let first = scheduler.acquire().await;
         // Booked for 1s, 2s and 3s.
@@ -428,7 +470,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn short_holds_delay_waiting_requests_only_as_needed() {
-        let scheduler = Arc::new(Scheduler::new(1, 4, Duration::from_secs(1)));
+        let scheduler = Arc::new(scheduler(1, 4, Duration::from_secs(1)));
         let t0 = Instant::now();
         let _first = scheduler.acquire().await;
         let starts = waiting(&scheduler, 3, t0);
@@ -439,7 +481,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn requests_waiting_on_a_held_token_move_to_another() {
-        let scheduler = Arc::new(Scheduler::new(2, 4, Duration::from_secs(1)));
+        let scheduler = Arc::new(scheduler(2, 4, Duration::from_secs(1)));
         let t0 = Instant::now();
         let _first = scheduler.acquire().await;
         let _second = scheduler.acquire().await;
@@ -452,7 +494,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn account_holds_reach_requests_waiting_on_every_token() {
-        let scheduler = Arc::new(Scheduler::new(2, 4, Duration::from_secs(1)));
+        let scheduler = Arc::new(scheduler(2, 4, Duration::from_secs(1)));
         let t0 = Instant::now();
         let _first = scheduler.acquire().await;
         let _second = scheduler.acquire().await;
@@ -472,7 +514,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn overloads_halve_the_requests_being_sent() {
-        let scheduler = Scheduler::new(1, 8, Duration::ZERO);
+        let scheduler = scheduler(1, 8, Duration::ZERO);
         let mut slots = Vec::new();
         for _ in 0..8 {
             slots.push(scheduler.acquire().await);
@@ -504,7 +546,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn successes_raise_the_limit_again() {
-        let scheduler = Scheduler::new(1, 8, Duration::ZERO);
+        let scheduler = scheduler(1, 8, Duration::ZERO);
         let mut slots = Vec::new();
         for _ in 0..8 {
             slots.push(scheduler.acquire().await);
@@ -532,7 +574,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cuts_reach_requests_waiting_for_their_start() {
-        let scheduler = Arc::new(Scheduler::new(1, 8, Duration::from_secs(1)));
+        let scheduler = Arc::new(scheduler(1, 8, Duration::from_secs(1)));
         let first = scheduler.acquire().await;
         // Seven more requests book starts at 1s to 7s, then stay in flight for 30s each.
         let tasks: Vec<_> = (0..7)
@@ -558,7 +600,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn requests_that_start_late_after_a_cut_can_cut_again() {
-        let scheduler = Scheduler::new(1, 8, Duration::from_secs(1));
+        let scheduler = scheduler(1, 8, Duration::from_secs(1));
         let t0 = Instant::now();
         let mut slots = Vec::new();
         for _ in 0..4 {

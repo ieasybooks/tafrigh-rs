@@ -5,8 +5,8 @@ mod format;
 mod layout;
 mod sample;
 
+use crate::files::{stage, write_atomic};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -113,19 +113,25 @@ impl OutputWriter {
         std::fs::create_dir_all(dir)
             .map_err(|err| Error::io(format!("creating {}", dir.display()), err))?;
         let compacted = compact(segments, self.min_words);
-        let files = self.outputs(dir, id);
-        let markers: Vec<_> = files.iter().map(|path| incomplete(path)).collect();
+        let targets: Vec<_> = self.targets(dir, id).collect();
+        let markers: Vec<_> = targets
+            .iter()
+            .map(|(path, _, _)| incomplete(path))
+            .collect();
         for marker in &markers {
             write_atomic(marker, |_| Ok(()))?;
         }
-        let mut staged = Vec::new();
-        for (path, format, uncompacted) in self.targets(dir, id) {
+        let mut staged = Vec::with_capacity(targets.len());
+        for (path, format, uncompacted) in targets {
             let content = if uncompacted { segments } else { &compacted };
-            staged.push(stage(&path, |out| format.write(content, out))?);
+            let temp = stage(&path, |out| format.write(content, out))?;
+            staged.push((path, temp));
         }
-        for (temp, path) in staged.into_iter().zip(&files) {
-            temp.persist(path)
+        let mut files = Vec::with_capacity(staged.len());
+        for (path, temp) in staged {
+            temp.persist(&path)
                 .map_err(|e| Error::io(format!("writing {}", path.display()), e.error))?;
+            files.push(path);
         }
         if complete {
             for marker in markers {
@@ -166,44 +172,17 @@ impl OutputWriter {
 
 // Keep the marker name short even for targets near the filesystem name limit.
 fn incomplete(path: &Path) -> PathBuf {
-    use std::fmt::Write as _;
-    let mut name = String::from(".tafrigh-");
-    for byte in Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes()) {
-        write!(name, "{byte:02x}").expect("string");
-    }
-    name.push_str(".incomplete");
-    path.with_file_name(name)
-}
-
-fn stage(
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
-) -> Result<tempfile::NamedTempFile> {
-    let create = || -> std::io::Result<_> {
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        let mut out = std::io::BufWriter::new(file.as_file_mut());
-        write(&mut out)?;
-        out.into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?
-            .sync_all()?;
-        Ok(file)
-    };
-    create().map_err(|e| Error::io(format!("writing {}", path.display()), e))
-}
-
-pub(crate) fn write_atomic(
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
-) -> Result<()> {
-    stage(path, write)?
-        .persist(path)
-        .map_err(|e| Error::io(format!("writing {}", path.display()), e.error))?;
-    Ok(())
+    let digest = Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes());
+    path.with_file_name(format!(
+        ".tafrigh-{}.incomplete",
+        crate::files::hex(&digest)
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn failed_update_requires_retry() {

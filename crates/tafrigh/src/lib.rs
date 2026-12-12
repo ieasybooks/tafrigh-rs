@@ -37,6 +37,7 @@
 pub mod audio;
 mod error;
 mod event;
+mod files;
 #[cfg(feature = "models")]
 pub mod models;
 pub mod output;

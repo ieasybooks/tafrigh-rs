@@ -6,9 +6,11 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
-use tafrigh::models::{CacheEntry, DownloadProgress, ModelMetadata, download, file_sha256};
+use tafrigh::models::{
+    CacheAccess, CacheEntry, DownloadProgress, ModelMetadata, download, file_sha256,
+};
 
-use crate::{CohereError, ModelVariant};
+use crate::CohereError;
 
 const TOKENIZER: &[u8] = include_bytes!("../tashkeel/tokenizer.gz");
 
@@ -45,17 +47,11 @@ pub(crate) const NANO: Layout = Layout {
 };
 
 pub(crate) async fn resolve(
-    variant: ModelVariant,
+    layout: &'static Layout,
     folder: &Path,
     base_url: &str,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
 ) -> Result<PathBuf, CohereError> {
-    let layout = match variant {
-        ModelVariant::V2TashkeelBf16 => FULL,
-        ModelVariant::V2NanoTashkeelBf16 => NANO,
-        _ => unreachable!("only Tashkeel models require conversion"),
-    };
-    let destination = folder.join(layout.filename);
     let revision = format!("{}#{}", base_url, layout.source.sha256);
     let entry = CacheEntry {
         file: ModelMetadata {
@@ -66,19 +62,19 @@ pub(crate) async fn resolve(
         source: revision,
         conversion: Some("namaa-gguf-v1"),
     };
-    let Some(guard) = entry.acquire(folder).await? else {
-        return Ok(destination);
+    let publisher = match entry.acquire(folder).await? {
+        CacheAccess::Hit(path) => return Ok(path),
+        CacheAccess::Miss(writer) => writer,
     };
     // A private staging directory ensures we only use freshly verified source bytes
     // and never remove an existing user file. Only the GGUF survives conversion.
     let staging = tempfile::tempdir_in(folder)?;
     let source = download(staging.path(), layout.source, base_url, progress).await?;
-    tracing::info!(%variant, "converting NAMAA weights to GGUF");
-    let folder = folder.to_owned();
+    tracing::info!(file = layout.filename, "converting NAMAA weights to GGUF");
     tokio::task::spawn_blocking(move || {
         let output = staging.path().join(layout.filename);
         let mut writer = BufWriter::new(File::create(&output)?);
-        convert(&layout, &mut File::open(source)?, &mut writer)?;
+        convert(layout, &mut File::open(source)?, &mut writer)?;
         writer.flush()?;
         drop(writer);
         if output.metadata()?.len() != layout.size {
@@ -87,7 +83,7 @@ pub(crate) async fn resolve(
         if file_sha256(&output)? != layout.sha256 {
             return Err(io::Error::other("incorrect Tashkeel GGUF digest").into());
         }
-        Ok(entry.publish(&folder, &output, guard)?)
+        Ok(publisher.publish(&output)?)
     })
     .await?
 }
@@ -154,6 +150,7 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+    use crate::ModelVariant;
 
     #[test]
     fn tensor_copy_preserves_bits_and_aligns_the_next_tensor() {
@@ -223,12 +220,9 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         let cached = folder.join(NANO.filename);
         File::create(&cached).unwrap().set_len(NANO.size).unwrap();
-        let path = resolve(
-            ModelVariant::V2NanoTashkeelBf16,
-            &folder,
-            "offline",
-            &|_| panic!("unexpected download"),
-        )
+        let path = resolve(&NANO, &folder, "offline", &|_| {
+            panic!("unexpected download")
+        })
         .await
         .unwrap();
         assert_eq!(path, cached);

@@ -14,7 +14,7 @@ use crate::audio::{
 };
 use crate::error::task_result;
 use crate::event::{Progress, TranscribeEvent};
-use crate::segment::{Merger, Segmenter, SpeechSpan};
+use crate::segment::{Merger, Segmenter, SpeechGroup, SpeechSpan};
 use crate::{Error, ErrorChain, Result, Segment, Word};
 
 /// What to do when a chunk still fails after the recognizer's own retries.
@@ -70,9 +70,7 @@ impl ChunkOptions {
     /// whole samples that chunking and padding round them to.
     #[must_use]
     pub fn longest_request(&self) -> Duration {
-        let pad = self
-            .padding
-            .map_or(0, |padding| duration_to_samples(padding.length));
+        let pad = self.padding.map_or(0, Padding::samples_per_side);
         samples_to_duration(
             duration_to_samples(self.max_chunk).saturating_add(pad.saturating_mul(2)),
         )
@@ -486,8 +484,8 @@ impl std::fmt::Display for Tally {
 /// Audio on its way to the recognizer.
 struct Request {
     chunk: AudioChunk,
-    /// Where the chunk's audio starts in the source, in samples.
-    first_sample: usize,
+    /// The unpadded audio in source sample coordinates.
+    source: SpeechSpan,
     /// Padding samples before the audio in `chunk.samples`.
     lead: usize,
     kind: RequestKind,
@@ -522,6 +520,36 @@ async fn recognize(
 }
 
 impl Request {
+    fn new(
+        index: usize,
+        source: SpeechSpan,
+        audio: &[i16],
+        padding: Option<Padding>,
+        kind: RequestKind,
+    ) -> Self {
+        let (samples, lead) = match padding {
+            Some(padding) => padding.apply_samples(audio, index as u64),
+            None => (audio.to_vec(), 0),
+        };
+        Self {
+            chunk: AudioChunk {
+                index,
+                start: samples_to_seconds(source.start),
+                end: samples_to_seconds(source.end),
+                lead_in: samples_to_seconds(lead),
+                samples,
+            },
+            // A custom segmenter can report a span past EOF. Resends may only
+            // slice the PCM that was actually present, excluding either pad.
+            source: SpeechSpan {
+                start: source.start,
+                end: source.start + audio.len(),
+            },
+            lead,
+            kind,
+        }
+    }
+
     /// Stretches of this chunk's speech that `segments` (its recognized words) leave
     /// uncovered, where at least `min_gap` samples of speech went unrecognized.
     ///
@@ -538,8 +566,8 @@ impl Request {
             .map(|word| (seconds_to_samples(word.start), seconds_to_samples(word.end)))
             .collect();
         words.sort_unstable();
-        let first = self.first_sample;
-        let last = first + self.chunk.samples.len() - 2 * self.lead;
+        let first = self.source.start;
+        let last = self.source.end;
 
         // Gaps between recognized words, chunk edges included.
         let mut gaps = Vec::new();
@@ -593,41 +621,17 @@ impl Request {
 
     /// A request for `region` (source samples within this chunk), padded like the chunk.
     fn resend(&self, region: SpeechSpan, padding: Option<Padding>) -> Request {
-        let audio_len = self.chunk.samples.len() - 2 * self.lead;
-        let from = region
-            .start
-            .saturating_sub(self.first_sample)
-            .min(audio_len);
-        let to = region
-            .end
-            .saturating_sub(self.first_sample)
-            .clamp(from, audio_len);
-        let audio = &self.chunk.samples[self.lead + from..self.lead + to];
-        let (samples, lead) = pad(audio, padding, self.chunk.index);
-        Request {
-            chunk: AudioChunk {
-                index: self.chunk.index,
-                start: samples_to_seconds(self.first_sample + from),
-                end: samples_to_seconds(self.first_sample + to),
-                lead_in: samples_to_seconds(lead),
-                samples,
-            },
-            first_sample: self.first_sample + from,
-            lead,
-            kind: RequestKind::Resend,
-        }
-    }
-}
-
-/// Pads `audio`; returns the samples and the padding samples on each side.
-fn pad(audio: &[i16], padding: Option<Padding>, index: usize) -> (Vec<i16>, usize) {
-    match padding {
-        Some(padding) => {
-            let (samples, _) = padding.apply(audio, index as u64);
-            let lead = (samples.len() - audio.len()) / 2;
-            (samples, lead)
-        }
-        None => (audio.to_vec(), 0),
+        let start = region.start.clamp(self.source.start, self.source.end);
+        let end = region.end.clamp(start, self.source.end);
+        let offset = self.lead + (start - self.source.start);
+        let audio = &self.chunk.samples[offset..offset + (end - start)];
+        Self::new(
+            self.chunk.index,
+            SpeechSpan { start, end },
+            audio,
+            padding,
+            RequestKind::Resend,
+        )
     }
 }
 
@@ -689,7 +693,6 @@ impl ChunkMeta {
                 (!text.is_empty()).then(|| (text.to_owned(), self.map_words(utterance.words)))
             })
             .collect();
-        let count = utterances.iter().map(|(_, w)| w.len()).sum::<usize>();
         if utterances
             .iter()
             .flat_map(|(_, w)| w)
@@ -697,19 +700,11 @@ impl ChunkMeta {
         {
             // Reserve space for words clipped to the same edge, including those in
             // different utterances. Never extend the recording to fit a subtitle.
-            let frame = 0.010_f64.min((self.end - self.start) / count as f64);
-            let mut earliest = self.start;
-            for (i, w) in utterances.iter_mut().flat_map(|(_, w)| w).enumerate() {
-                w.start = w
-                    .start
-                    .max(earliest)
-                    .min(self.end - (count - i) as f64 * frame);
-                w.end = w
-                    .end
-                    .max(w.start + frame)
-                    .min(self.end - (count - i - 1) as f64 * frame);
-                earliest = w.end;
-            }
+            Word::fit(
+                utterances.iter_mut().flat_map(|(_, words)| words),
+                self.start,
+                self.end,
+            );
         }
         if utterances.is_empty() {
             return Recognized {
@@ -792,51 +787,29 @@ impl Producer {
         let mut floats = Vec::with_capacity(BLOCK_SAMPLES);
         let mut spans = Vec::new();
         let mut decoded = 0;
+        // Wait for room in the channel, so only a few chunks' audio is ever waiting.
+        let send = |message| self.tx.blocking_send(message).map_err(|_| Error::Cancelled);
+        let send_chunk = |request| send(Produced::Chunk(Box::new(request)));
         while reader.read(&mut block, BLOCK_SAMPLES)? > 0 {
             decoded += block.len();
             self.chunker.add_audio(&block);
             floats.clear();
             floats.extend(block.iter().copied().map(sample_to_f32));
             session.push(&floats, &mut spans)?;
-            self.send_chunks(&mut spans)?;
-            self.send(Produced::Decoded(samples_to_seconds(decoded)))?;
-            let next = session.retain_from();
-            if self
-                .chunker
-                .merger
-                .as_ref()
-                .and_then(Merger::retain_from)
-                .is_some_and(|start| next.saturating_sub(start) >= self.chunker.max_len)
-                && let Some(request) = self.chunker.finish()
-            {
-                self.send(Produced::Chunk(Box::new(request)))?;
+            self.chunker.cut(spans.drain(..), send_chunk)?;
+            send(Produced::Decoded(samples_to_seconds(decoded)))?;
+            if let Some(request) = self.chunker.advance(session.retain_from()) {
+                send_chunk(request)?;
             }
-            self.chunker.discard_before(next);
         }
 
         session.finish(&mut spans)?;
-        self.send_chunks(&mut spans)?;
+        self.chunker.cut(spans.drain(..), send_chunk)?;
         if let Some(request) = self.chunker.finish() {
-            self.send(Produced::Chunk(Box::new(request)))?;
+            send_chunk(request)?;
         }
-        self.send(Produced::Segmented(self.chunker.chunks))
+        send(Produced::Segmented(self.chunker.chunks))
     }
-
-    fn send_chunks(&mut self, spans: &mut Vec<SpeechSpan>) -> Result<()> {
-        let tx = &self.tx;
-        self.chunker.cut(spans.drain(..), |request| {
-            send(tx, Produced::Chunk(Box::new(request)))
-        })
-    }
-
-    fn send(&self, message: Produced) -> Result<()> {
-        send(&self.tx, message)
-    }
-}
-
-/// Waits for room in the channel, so only a few chunks' audio is ever waiting.
-fn send(tx: &mpsc::Sender<Produced>, message: Produced) -> Result<()> {
-    tx.blocking_send(message).map_err(|_| Error::Cancelled)
 }
 
 /// Cuts speech spans into padded requests, merging consecutive spans when configured, and
@@ -845,8 +818,6 @@ struct Chunker {
     max_len: usize,
     padding: Option<Padding>,
     merger: Option<Merger>,
-    /// Speech spans inside the chunk the merger is still growing.
-    parts: Vec<SpeechSpan>,
     pcm: PcmWindow,
     /// Chunks cut so far.
     chunks: usize,
@@ -858,7 +829,6 @@ impl Chunker {
             max_len,
             padding,
             merger: merge.then(|| Merger::new(max_len)),
-            parts: Vec::new(),
             pcm: PcmWindow::default(),
             chunks: 0,
         }
@@ -885,17 +855,12 @@ impl Chunker {
                     end: (start + self.max_len).min(span.end),
                 };
                 start = piece.end;
-                let Some(merger) = &mut self.merger else {
-                    send(self.request(piece, vec![piece]))?;
-                    continue;
+                let group = match &mut self.merger {
+                    Some(merger) => merger.push(piece),
+                    None => Some(SpeechGroup::single(piece)),
                 };
-                match merger.push(piece) {
-                    // `piece` starts a new chunk; the finished one holds the parts so far.
-                    Some(finished) => {
-                        let parts = std::mem::replace(&mut self.parts, vec![piece]);
-                        send(self.request(finished, parts))?;
-                    }
-                    None => self.parts.push(piece),
+                if let Some(group) = group {
+                    send(self.request(group))?;
                 }
             }
         }
@@ -904,38 +869,39 @@ impl Chunker {
 
     /// The request for the chunk the merger was still growing when the recording ended.
     fn finish(&mut self) -> Option<Request> {
-        let span = self.merger.as_mut()?.finish()?;
-        let parts = std::mem::take(&mut self.parts);
-        Some(self.request(span, parts))
+        let group = self.merger.as_mut()?.finish()?;
+        Some(self.request(group))
     }
 
-    /// Drops audio before `sample`, except what the chunk being merged still needs.
-    fn discard_before(&mut self, sample: usize) {
+    /// Flush a group that cannot grow before discarding the audio it needs.
+    fn advance(&mut self, sample: usize) -> Option<Request> {
+        let finished = self
+            .merger
+            .as_mut()
+            .and_then(|merger| merger.advance(sample));
+        let request = finished.map(|group| self.request(group));
         let keep = self
             .merger
             .as_ref()
             .and_then(Merger::retain_from)
             .map_or(sample, |start| start.min(sample));
         self.pcm.discard_before(keep);
+        request
     }
 
-    /// The request for the chunk covering `span`, which holds the speech spans `speech`.
-    fn request(&mut self, span: SpeechSpan, speech: Vec<SpeechSpan>) -> Request {
+    /// The request for the merged interval and its individual speech spans.
+    fn request(&mut self, group: SpeechGroup) -> Request {
         let index = self.chunks;
         self.chunks += 1;
-        let (samples, lead) = pad(self.pcm.slice(span), self.padding, index);
-        Request {
-            chunk: AudioChunk {
-                index,
-                start: samples_to_seconds(span.start),
-                end: samples_to_seconds(span.end),
-                lead_in: samples_to_seconds(lead),
-                samples,
+        Request::new(
+            index,
+            group.span,
+            self.pcm.slice(group.span),
+            self.padding,
+            RequestKind::Chunk {
+                speech: group.parts,
             },
-            first_sample: span.start,
-            lead,
-            kind: RequestKind::Chunk { speech },
-        }
+        )
     }
 }
 
@@ -1278,26 +1244,19 @@ mod tests {
     /// A chunk of `len` samples starting at source sample `first`, padded with `lead` zeros on
     /// each side; sample values count up from 1 so slices are recognizable.
     fn request(first: usize, len: usize, lead: usize, speech: &[(usize, usize)]) -> Request {
-        let mut samples = vec![0; lead];
-        samples.extend((1..=len).map(|i| i as i16));
-        samples.extend(std::iter::repeat_n(0, lead));
-        Request {
-            chunk: AudioChunk {
-                index: 3,
-                start: samples_to_seconds(first),
-                end: samples_to_seconds(first + len),
-                lead_in: samples_to_seconds(lead),
-                samples,
-            },
-            first_sample: first,
-            lead,
-            kind: RequestKind::Chunk {
+        let audio: Vec<_> = (1..=len).map(|i| i as i16).collect();
+        Request::new(
+            3,
+            span(first, first + len),
+            &audio,
+            Some(Padding::silence(samples_to_duration(lead))),
+            RequestKind::Chunk {
                 speech: speech
                     .iter()
                     .map(|&(start, end)| SpeechSpan { start, end })
                     .collect(),
             },
-        }
+        )
     }
 
     /// A segment holding one word per `(start, end)`, in seconds.
@@ -1390,6 +1349,21 @@ mod tests {
         // Regions reaching past the chunk are clamped to it.
         let clamped = chunk.resend(span(53 * S, 60 * S), None);
         assert_eq!(clamped.chunk.samples.len(), S);
+    }
+
+    #[test]
+    fn silence_flushes_a_merged_request_with_the_original_speech_spans() {
+        let mut chunker = Chunker::new(10, true, None);
+        chunker.add_audio(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let speech = [span(1, 3), span(5, 7)];
+        chunker
+            .cut(speech.into_iter(), |_| panic!("group still has room"))
+            .unwrap();
+        assert!(chunker.advance(10).is_none());
+        let request = chunker.advance(11).unwrap();
+        assert_eq!(request.chunk.samples, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(request.missed_speech(&[], 1), speech);
+        assert!(chunker.finish().is_none());
     }
 
     #[test]

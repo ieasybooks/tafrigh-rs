@@ -110,6 +110,25 @@ fn removed_language_flags_are_rejected_and_the_old_environment_is_ignored() {
 }
 
 #[test]
+fn unrepresentable_wit_interval_reports_the_rate_option() {
+    let output = command()
+        .env("PATH", "")
+        .args([
+            "recording.mp3",
+            "--transcriber",
+            "wit",
+            "-w",
+            "test",
+            "--wit-rps",
+            "1e-30",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--wit-rps"), "{}", stderr(&output));
+}
+
+#[test]
 fn invalid_arguments_fail_before_tool_setup() {
     for args in [
         vec!["--max-chunk", "0"],

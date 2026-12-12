@@ -1,7 +1,7 @@
 //! What the local model backends share, enabled by the `models` feature: where a model runs,
 //! the model cache, and verified downloads.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,6 +11,27 @@ use tokio::io::AsyncWriteExt;
 
 /// Native inference threads the ggml runtime of the GGUF backends can use at most.
 pub const MAX_THREADS: usize = 512;
+
+/// Automatic CPU budget for local recognizers, respecting process constraints.
+pub fn available_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_THREADS)
+}
+
+/// Wait for an inference reply, including a reply that raced a worker shutdown.
+/// A queue permit reserved before shutdown can leave a sender alive after the
+/// last worker has gone, so the reply alone cannot guarantee termination.
+pub async fn worker_reply<T>(
+    mut result: tokio::sync::oneshot::Receiver<T>,
+    closed: impl Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer=&mut result=>answer.ok(),
+        ()=closed=>result.try_recv().ok(),
+    }
+}
 
 /// Where a local model runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -166,26 +187,7 @@ pub fn hugging_face(repository: &str, revision: &str) -> String {
 
 /// SHA-256 for logging or verifying the exact model used. Reads in bounded blocks.
 pub fn file_sha256(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut buf = vec![0; 1024 * 1024];
-    let mut hash = Sha256::new();
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    Ok(hex_digest(hash))
-}
-
-fn hex_digest(hash: Sha256) -> String {
-    let mut actual = String::with_capacity(64);
-    for byte in hash.finalize() {
-        write!(actual, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    actual
+    crate::files::digest(path).map(|bytes| crate::files::hex(&bytes))
 }
 
 /// Describes a pinned download or conversion. Only public revision identifiers belong in source.
@@ -231,38 +233,54 @@ impl CacheEntry {
         Ok(digest == self.file.sha256)
     }
 
-    /// Returns a writer lock on a miss. Rechecks after waiting for other processes.
-    pub async fn acquire(
-        &self,
-        directory: &Path,
-    ) -> Result<Option<std::fs::File>, ModelDownloadError> {
+    /// Returns the existing entry or exclusive publication rights on a cache miss.
+    pub async fn acquire(&self, directory: &Path) -> Result<CacheAccess, ModelDownloadError> {
+        let destination = directory.join(self.file.filename);
         if self.cached(directory).await? {
-            return Ok(None);
+            return Ok(CacheAccess::Hit(destination));
         }
         tokio::fs::create_dir_all(directory).await?;
         let guard = lock(&directory.join(format!("{}.lock", self.file.filename))).await?;
         if self.cached(directory).await? {
-            return Ok(None);
+            return Ok(CacheAccess::Hit(destination));
         }
-        Ok(Some(guard))
+        Ok(CacheAccess::Miss(CacheWriter {
+            destination,
+            receipt_path: self.receipt_path(directory),
+            receipt: self.receipt(),
+            _lock: guard,
+        }))
     }
+}
 
-    /// Publish a verified staged file, keeping the writer lock through both renames.
-    pub fn publish(
-        &self,
-        directory: &Path,
-        part: &Path,
-        _guard: std::fs::File,
-    ) -> std::io::Result<PathBuf> {
+/// Outcome of looking up a pinned cache entry.
+#[derive(Debug)]
+pub enum CacheAccess {
+    /// A usable file was found, possibly after another process finished writing it.
+    Hit(PathBuf),
+    /// The caller has exclusive permission to publish this entry.
+    Miss(CacheWriter),
+}
+
+/// Binds the writer lock and receipt to the destination checked during acquisition.
+#[derive(Debug)]
+pub struct CacheWriter {
+    destination: PathBuf,
+    receipt_path: PathBuf,
+    receipt: String,
+    _lock: std::fs::File,
+}
+
+impl CacheWriter {
+    /// Publish verified bytes from a staging file on the same filesystem.
+    pub fn publish(self, part: &Path) -> std::io::Result<PathBuf> {
         use std::io::Write;
+        let directory = self.destination.parent().expect("cache directory");
         let mut receipt = tempfile::NamedTempFile::new_in(directory)?;
-        receipt.write_all(self.receipt().as_bytes())?;
-        let destination = directory.join(self.file.filename);
-        std::fs::rename(part, &destination)?;
-        receipt
-            .persist(self.receipt_path(directory))
-            .map_err(|e| e.error)?;
-        Ok(destination)
+        receipt.write_all(self.receipt.as_bytes())?;
+        std::fs::rename(part, &self.destination)?;
+        receipt.persist(self.receipt_path).map_err(|e| e.error)?;
+        Ok(self.destination)
     }
 }
 
@@ -277,14 +295,14 @@ pub async fn download(
     base_url: &str,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
 ) -> Result<PathBuf, ModelDownloadError> {
-    let destination = directory.join(metadata.filename);
     let entry = CacheEntry {
         file: metadata,
         source: base_url.to_owned(),
         conversion: None,
     };
-    let Some(guard) = entry.acquire(directory).await? else {
-        return Ok(destination);
+    let writer = match entry.acquire(directory).await? {
+        CacheAccess::Hit(path) => return Ok(path),
+        CacheAccess::Miss(writer) => writer,
     };
     let part = directory.join(format!("{}.part", metadata.filename));
     let result = download_part(&part, metadata, base_url, progress).await;
@@ -292,7 +310,7 @@ pub async fn download(
         let _ = tokio::fs::remove_file(&part).await;
         return Err(error);
     }
-    Ok(entry.publish(directory, &part, guard)?)
+    Ok(writer.publish(&part)?)
 }
 
 /// Locks `path` for this process, waiting while another download holds it.
@@ -364,7 +382,7 @@ async fn download_part(
             actual: downloaded,
         });
     }
-    let actual = hex_digest(hasher);
+    let actual = crate::files::hex(&hasher.finalize());
     if actual != metadata.sha256 {
         return Err(ModelDownloadError::DownloadHash {
             filename: metadata.filename.into(),
@@ -532,13 +550,21 @@ mod tests {
             source: "revision".into(),
             conversion: Some("one"),
         };
-        let lock = entry.acquire(dir.path()).await.unwrap().unwrap();
+        let CacheAccess::Miss(writer) = entry.acquire(dir.path()).await.unwrap() else {
+            panic!("unexpected hit")
+        };
         let part = dir.path().join("part");
         std::fs::write(&part, b"abc").unwrap();
-        entry.publish(dir.path(), &part, lock).unwrap();
-        assert!(entry.acquire(dir.path()).await.unwrap().is_none());
+        writer.publish(&part).unwrap();
+        assert!(matches!(
+            entry.acquire(dir.path()).await.unwrap(),
+            CacheAccess::Hit(_)
+        ));
         entry.conversion = Some("two");
-        assert!(entry.acquire(dir.path()).await.unwrap().is_some());
+        assert!(matches!(
+            entry.acquire(dir.path()).await.unwrap(),
+            CacheAccess::Miss(_)
+        ));
     }
 
     #[tokio::test]

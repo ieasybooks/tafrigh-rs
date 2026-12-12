@@ -448,7 +448,7 @@ pub struct Models {
     pub cohere_batch_size: Option<usize>,
 
     /// Compare Cohere models using fixed windows, consecutive per-file batches and a logged model SHA-256. Implies --vad none.
-    #[usage(long)]
+    #[usage(long, negate = "no-cohere-fixed-batches")]
     pub cohere_fixed_batches: bool,
 
     /// Native inference threads, at most the available CPU parallelism and 512. Omitted or 0:
@@ -613,6 +613,8 @@ mod tests {
             "--no-skip-existing",
             "--save-metadata",
             "--no-save-metadata",
+            "--cohere-fixed-batches",
+            "--no-cohere-fixed-batches",
         ]);
         assert_eq!(args.output.dir, Some("last".into()));
         assert_eq!(
@@ -626,6 +628,7 @@ mod tests {
         assert!(!args.output.keep_uncompacted);
         assert!(!args.output.skip_existing);
         assert!(!args.tools.save_metadata);
+        assert!(!args.models.cohere_fixed_batches);
     }
 
     #[test]

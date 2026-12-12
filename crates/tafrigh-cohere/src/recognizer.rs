@@ -34,15 +34,75 @@ pub struct CohereRecognizer {
     /// `max_audio_duration` in samples, so chunks are checked exactly.
     max_samples: usize,
     batch_size: usize,
-    fixed_batches: bool,
     threads: usize,
     word_timings: bool,
-    requests: mpsc::Sender<Request>,
-    publish: Arc<tokio::sync::Mutex<()>>,
+    requests: Queue,
+}
+
+#[derive(Debug, Clone)]
+enum Queue {
+    Dynamic(mpsc::Sender<Request>),
+    Fixed(mpsc::Sender<Vec<Request>>),
+}
+
+impl Queue {
+    async fn closed(&self) {
+        match self {
+            Self::Dynamic(tx) => tx.closed().await,
+            Self::Fixed(tx) => tx.closed().await,
+        }
+    }
+}
+
+enum Batches {
+    Dynamic {
+        receiver: mpsc::Receiver<Request>,
+        size: usize,
+        wait: Duration,
+    },
+    Fixed(mpsc::Receiver<Vec<Request>>),
+}
+
+impl Batches {
+    fn channel(fixed: bool, size: usize, wait: Duration) -> (Queue, Self) {
+        if fixed {
+            // A single message owns a whole file-local group. One queued group
+            // allows the next batch to prepare while the current batch is running.
+            let (tx, rx) = mpsc::channel(1);
+            (Queue::Fixed(tx), Self::Fixed(rx))
+        } else {
+            let (tx, receiver) = mpsc::channel(size);
+            (
+                Queue::Dynamic(tx),
+                Self::Dynamic {
+                    receiver,
+                    size,
+                    wait,
+                },
+            )
+        }
+    }
+
+    async fn next(&mut self) -> Option<Vec<Request>> {
+        match self {
+            Self::Dynamic {
+                receiver,
+                size,
+                wait,
+            } => {
+                let first = receiver.recv().await?;
+                Some(collect_batch(receiver, first, *size, *wait).await)
+            }
+            Self::Fixed(rx) => {
+                let mut group = rx.recv().await?;
+                group.retain(|request| !request.reply.is_closed());
+                Some(group)
+            }
+        }
+    }
 }
 
 struct Request {
-    group: Option<usize>,
     pcm: Vec<f32>,
     /// Where the chunk is, for warnings: its index and source start and end in seconds.
     chunk: (usize, f64, f64),
@@ -50,13 +110,8 @@ struct Request {
 }
 
 impl Request {
-    fn new(
-        chunk: &AudioChunk,
-        reply: oneshot::Sender<Result<Recognition, CohereError>>,
-        group: Option<usize>,
-    ) -> Self {
+    fn new(chunk: &AudioChunk, reply: oneshot::Sender<Result<Recognition, CohereError>>) -> Self {
         Self {
-            group,
             pcm: pcm_f32(chunk),
             chunk: (chunk.index, chunk.start, chunk.end),
             reply,
@@ -155,20 +210,15 @@ impl CohereRecognizer {
             threads,
             "opened Cohere session"
         );
-        let (requests, receiver) = mpsc::channel(batch_size);
+        let (requests, batches) =
+            Batches::channel(config.fixed_batches, batch_size, config.batch_wait);
         let options = RunOptions {
             language: Some(config.language.code().into()),
             timestamps,
             // Cohere hard-codes the <|pnc|> prompt; it has no PNC toggle.
             ..RunOptions::default()
         };
-        tokio::spawn(worker(
-            session,
-            receiver,
-            options,
-            batch_size,
-            config.batch_wait,
-        ));
+        tokio::spawn(worker(session, batches, options));
         Ok(Self {
             backend,
             is_v2,
@@ -176,10 +226,8 @@ impl CohereRecognizer {
             max_audio_duration,
             max_samples: samples_in(max_audio_duration),
             batch_size,
-            fixed_batches: config.fixed_batches,
             threads,
             word_timings,
-            publish: Arc::default(),
             requests,
         })
     }
@@ -315,21 +363,25 @@ fn automatic_threads(gpu: bool, available: usize) -> usize {
 }
 
 impl CohereRecognizer {
+    async fn recognize_individually(
+        &self,
+        chunks: &[&AudioChunk],
+    ) -> Vec<Result<Recognition, BoxError>> {
+        let mut results = Vec::new();
+        for chunk in chunks {
+            results.push(self.recognize(chunk).await);
+        }
+        results
+    }
+
     async fn answer(
         &self,
         chunk: &AudioChunk,
-        mut result: oneshot::Receiver<Result<Recognition, CohereError>>,
+        result: oneshot::Receiver<Result<Recognition, CohereError>>,
     ) -> Result<Recognition, BoxError> {
-        // A reserved permit can enqueue after the worker has dropped its receiver.
-        // In that case the queued reply sender stays alive, but nobody can answer it.
-        let answer = tokio::select! {
-            biased;
-            answer = &mut result => answer.map_err(|_| CohereError::WorkerStopped)?,
-            () = self.requests.closed() => {
-                // A reply may arrive between polling `result` and observing closure.
-                result.try_recv().map_err(|_| CohereError::WorkerStopped)?
-            }
-        };
+        let answer = tafrigh::models::worker_reply(result, self.requests.closed())
+            .await
+            .ok_or(CohereError::WorkerStopped)?;
         let mut recognition = answer?;
         if self.word_timings {
             for utterance in &mut recognition.utterances {
@@ -343,7 +395,7 @@ impl CohereRecognizer {
 #[async_trait]
 impl ChunkRecognizer for CohereRecognizer {
     fn fixed_batch_size(&self) -> Option<usize> {
-        self.fixed_batches.then_some(self.batch_size)
+        matches!(self.requests, Queue::Fixed(_)).then_some(self.batch_size)
     }
 
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
@@ -359,32 +411,34 @@ impl ChunkRecognizer for CohereRecognizer {
         if chunk.samples.len() < MIN_SAMPLES {
             return Ok(Recognition::default());
         }
-        let exclusive = if self.fixed_batches {
-            Some(self.publish.lock().await)
-        } else {
-            None
-        };
-        let permit = self
-            .requests
-            .reserve()
-            .await
-            .map_err(|_| CohereError::WorkerStopped)?;
         let (reply, result) = oneshot::channel();
-        permit.send(Request::new(chunk, reply, self.fixed_batches.then_some(1)));
-        drop(exclusive);
+        match &self.requests {
+            Queue::Dynamic(sender) => {
+                let permit = sender
+                    .reserve()
+                    .await
+                    .map_err(|_| CohereError::WorkerStopped)?;
+                permit.send(Request::new(chunk, reply));
+            }
+            Queue::Fixed(sender) => {
+                let permit = sender
+                    .reserve()
+                    .await
+                    .map_err(|_| CohereError::WorkerStopped)?;
+                permit.send(vec![Request::new(chunk, reply)]);
+            }
+        }
         self.answer(chunk, result).await
     }
 
     async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
-        if !self.fixed_batches
-            || chunks.len() > self.batch_size
+        let Queue::Fixed(sender) = &self.requests else {
+            return self.recognize_individually(chunks).await;
+        };
+        if chunks.len() > self.batch_size
             || chunks.iter().any(|c| c.samples.len() > self.max_samples)
         {
-            let mut results = Vec::new();
-            for chunk in chunks {
-                results.push(self.recognize(chunk).await);
-            }
-            return results;
+            return self.recognize_individually(chunks).await;
         }
         let count = chunks
             .iter()
@@ -393,29 +447,25 @@ impl ChunkRecognizer for CohereRecognizer {
         if count == 0 {
             return chunks.iter().map(|_| Ok(Recognition::default())).collect();
         }
-        // One reservation and no suspension while publishing a group. All producers
-        // sharing this session use the same exclusive ordering, including singletons.
-        let exclusive = self.publish.lock().await;
-        let Ok(mut permits) = self.requests.reserve_many(count).await else {
+        // Reserve space before allocating float PCM, even for partial groups.
+        let Ok(permit) = sender.reserve().await else {
             return chunks
                 .iter()
                 .map(|_| Err(CohereError::WorkerStopped.into()))
                 .collect();
         };
         let mut pending = Vec::with_capacity(chunks.len());
+        let mut group = Vec::with_capacity(count);
         for chunk in chunks {
             if chunk.samples.len() < MIN_SAMPLES {
                 pending.push(None);
                 continue;
             }
             let (reply, result) = oneshot::channel();
-            permits
-                .next()
-                .expect("one permit per nonempty request")
-                .send(Request::new(chunk, reply, Some(count)));
+            group.push(Request::new(chunk, reply));
             pending.push(Some(result));
         }
-        drop(exclusive);
+        permit.send(group);
         let mut results = Vec::with_capacity(chunks.len());
         for (chunk, response) in chunks.iter().zip(pending) {
             results.push(match response {
@@ -461,17 +511,7 @@ fn fit_edge_words(words: &mut [Word], chunk: &AudioChunk) {
     if duration <= 0.0 || (first.end - start >= 0.001 && end - last.start >= 0.001) {
         return;
     }
-    let count = words.len();
-    let frame = 0.010_f64.min(duration / count as f64);
-    let mut earliest = start;
-    for (i, word) in words.iter_mut().enumerate() {
-        let remaining = count - i;
-        let latest_start = end - remaining as f64 * frame;
-        let latest_end = end - (remaining - 1) as f64 * frame;
-        word.start = word.start.max(earliest).min(latest_start);
-        word.end = word.end.max(word.start + frame).min(latest_end);
-        earliest = word.end;
-    }
+    Word::fit(words, start, end);
 }
 
 fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
@@ -577,17 +617,6 @@ async fn collect_batch(
     size: usize,
     wait: Duration,
 ) -> Vec<Request> {
-    if let Some(count) = first.group {
-        let mut requests = vec![first];
-        while requests.len() < count {
-            let Some(next) = receiver.recv().await else {
-                return vec![];
-            };
-            requests.push(next);
-        }
-        requests.retain(|r| !r.reply.is_closed());
-        return requests;
-    }
     let mut requests = vec![first];
     let deadline = tokio::time::Instant::now() + wait;
     while requests.len() < size {
@@ -606,15 +635,8 @@ async fn collect_batch(
     requests
 }
 
-async fn worker(
-    mut session: Session,
-    mut receiver: mpsc::Receiver<Request>,
-    options: RunOptions,
-    batch_size: usize,
-    batch_wait: Duration,
-) {
-    while let Some(first) = receiver.recv().await {
-        let requests = collect_batch(&mut receiver, first, batch_size, batch_wait).await;
+async fn worker(mut session: Session, mut batches: Batches, options: RunOptions) {
+    while let Some(requests) = batches.next().await {
         if requests.is_empty() {
             continue;
         }
@@ -689,11 +711,9 @@ mod tests {
             max_audio_duration: MAX_AUDIO_DURATION,
             max_samples: samples_in(MAX_AUDIO_DURATION),
             batch_size: 1,
-            fixed_batches: false,
             threads: 1,
             word_timings: false,
-            publish: Arc::default(),
-            requests,
+            requests: Queue::Dynamic(requests),
         };
         (recognizer, receiver)
     }
@@ -842,13 +862,13 @@ mod tests {
 
     #[tokio::test]
     async fn comparison_batches_end_at_file_boundaries_even_with_zero_wait() {
-        let (mut recognizer, mut rx) = fake_recognizer();
+        let (mut recognizer, _) = fake_recognizer();
         recognizer.batch_size = 3;
-        recognizer.fixed_batches = true;
+        let (queue, mut batches) = Batches::channel(true, 3, Duration::ZERO);
+        recognizer.requests = queue;
         let worker = tokio::spawn(async move {
             let mut groups = Vec::new();
-            while let Some(first) = rx.recv().await {
-                let requests = collect_batch(&mut rx, first, 3, Duration::ZERO).await;
+            while let Some(requests) = batches.next().await {
                 groups.push(
                     requests
                         .iter()
@@ -909,7 +929,7 @@ mod tests {
         let (mut recognizer, _) = fake_recognizer();
         recognizer.batch_size = 4;
         let (sender, mut receiver) = mpsc::channel(4);
-        recognizer.requests = sender;
+        recognizer.requests = Queue::Dynamic(sender);
         let worker = tokio::spawn(async move {
             let mut requests = Vec::new();
             // Hold the first four answers until the next four requests arrive.
@@ -953,7 +973,7 @@ mod tests {
     async fn cancelling_a_request_waiting_for_capacity_does_not_block_the_queue() {
         let (mut recognizer, _) = fake_recognizer();
         let (sender, mut receiver) = mpsc::channel(1);
-        recognizer.requests = sender;
+        recognizer.requests = Queue::Dynamic(sender);
         let audio = chunk(vec![1; MIN_SAMPLES]);
         let mut first = Box::pin(recognizer.recognize(&audio));
         assert!(
@@ -998,7 +1018,7 @@ mod tests {
         PCM_CONVERSIONS.set(0);
         let (mut recognizer, _) = fake_recognizer();
         let (sender, _receiver) = mpsc::channel(1);
-        recognizer.requests = sender;
+        recognizer.requests = Queue::Dynamic(sender);
         let audio = chunk(vec![1; MIN_SAMPLES]);
         let mut queued = Box::pin(recognizer.recognize(&audio));
         let mut waiting = Box::pin(recognizer.recognize(&audio));
@@ -1025,7 +1045,7 @@ mod tests {
             error.downcast_ref::<CohereError>(),
             Some(CohereError::WorkerStopped)
         ));
-        assert!(recognizer.requests.is_closed());
+        assert!(matches!(recognizer.requests, Queue::Dynamic(sender) if sender.is_closed()));
     }
 
     #[tokio::test]
@@ -1299,7 +1319,6 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(4);
         let (reply, result) = oneshot::channel();
         let first = Request {
-            group: None,
             pcm: vec![0.0],
             chunk: (0, 0.0, 0.0),
             reply,
@@ -1308,7 +1327,6 @@ mod tests {
         drop(cancelled_result);
         sender
             .send(Request {
-                group: None,
                 pcm: vec![1.0],
                 chunk: (1, 0.0, 0.0),
                 reply: cancelled,
@@ -1336,7 +1354,6 @@ mod tests {
             results.push(result);
             sender
                 .send(Request {
-                    group: None,
                     pcm: vec![0.0],
                     chunk: (0, 0.0, 0.0),
                     reply,

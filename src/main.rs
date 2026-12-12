@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tafrigh::source::Input;
-use tafrigh::{ChunkRecognizer, ChunkedTranscriber, Event, Tafrigh};
+use tafrigh::{ChunkedTranscriber, Event, Tafrigh};
 #[cfg(feature = "audar")]
 use tafrigh_audar::AudarRecognizer;
 #[cfg(feature = "cohere")]
@@ -83,21 +83,10 @@ async fn start(run: Run, ui: &Arc<Ui>) -> anyhow::Result<ExitCode> {
     let ytdlp = run.inputs.iter().any(Input::is_url).then_some(&run.ytdlp);
     let builder = match run.backend {
         Backend::Audio(audio_run) => {
-            let AudioRun {
-                mut audio,
-                recognizer,
-            } = *audio_run;
             // Before any model download, so a missing program fails fast.
-            setup::check_tools(Some(&audio.decoder), ytdlp).await?;
+            setup::check_tools(Some(&audio_run.audio.decoder), ytdlp).await?;
             let ui = ui.clone();
-            Tafrigh::lazy(async move {
-                let recognizer = load(recognizer, &ui, &mut audio).await?;
-                let segmenter = audio.segmenter.build()?;
-                Ok::<_, anyhow::Error>(
-                    ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
-                        .with_decoder(audio.decoder),
-                )
-            })
+            Tafrigh::lazy(async move { load(*audio_run, &ui).await })
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;
@@ -130,11 +119,8 @@ async fn start(run: Run, ui: &Arc<Ui>) -> anyhow::Result<ExitCode> {
     not(any(feature = "cohere", feature = "audar", feature = "tinyasr")),
     expect(unused_variables, reason = "only local models show download progress")
 )]
-async fn load(
-    recognizer: Recognizer,
-    ui: &Ui,
-    #[cfg_attr(not(feature = "cohere"), allow(unused_variables))] audio: &mut setup::Audio,
-) -> anyhow::Result<Arc<dyn ChunkRecognizer>> {
+async fn load(run: AudioRun, ui: &Ui) -> anyhow::Result<ChunkedTranscriber> {
+    let AudioRun { audio, recognizer } = run;
     Ok(match recognizer {
         Recognizer::Wit(config) => {
             let tokens = config.tokens.len();
@@ -151,7 +137,7 @@ async fn load(
                 "Wit.ai: {tokens} token(s), language {}",
                 recognizer.language()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
         #[cfg(feature = "cohere")]
         Recognizer::Cohere {
@@ -171,7 +157,7 @@ async fn load(
                 },
             )
             .await?;
-            audio.cohere_window(recognizer.is_v2());
+            let audio = audio.for_cohere(recognizer.is_v2());
             tracing::info!(
                 "Cohere Transcribe {model} on {} ({}), max batch {}, native inference threads {}",
                 recognizer.backend(),
@@ -179,7 +165,7 @@ async fn load(
                 recognizer.batch_size(),
                 recognizer.threads()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
         #[cfg(feature = "audar")]
         Recognizer::Audar(config) => {
@@ -194,7 +180,7 @@ async fn load(
                 recognizer.device_name(),
                 recognizer.threads()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
         #[cfg(feature = "tinyasr")]
         Recognizer::Tinyasr(config) => {
@@ -206,7 +192,7 @@ async fn load(
                 "TinyASR Arabic on the CPU, {} chunks at once",
                 recognizer.threads()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
     })
 }

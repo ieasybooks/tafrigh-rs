@@ -38,7 +38,7 @@ impl WitRecognizer {
     /// looks up the apps' language when not given.
     pub async fn new(mut config: WitConfig) -> Result<Self, WitError> {
         config.tokens = crate::config::distinct_tokens(config.tokens);
-        config.validate()?;
+        let schedule = config.schedule()?;
         if config.audio_format == AudioFormat::Opus {
             audio::check_opus(&config.ffmpeg).await?;
         }
@@ -53,11 +53,7 @@ impl WitRecognizer {
             Some(language) => language.clone(),
             None => language::detect(&client, &config).await?,
         };
-        let scheduler = Scheduler::new(
-            config.tokens.len(),
-            config.max_in_flight_per_token,
-            config.request_interval()?,
-        );
+        let scheduler = Scheduler::new(schedule);
         let cores = std::thread::available_parallelism().map_or(1, NonZero::get);
         Ok(Self {
             client,
@@ -233,7 +229,7 @@ impl ChunkRecognizer for WitRecognizer {
     }
 
     fn max_in_flight(&self) -> usize {
-        self.config.tokens.len() * self.config.max_in_flight_per_token
+        self.scheduler.max_in_flight()
     }
 }
 

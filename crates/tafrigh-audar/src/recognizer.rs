@@ -6,7 +6,7 @@ use tafrigh::audio::{AudioChunk, SAMPLE_RATE};
 use tafrigh::{BoxError, ChunkRecognizer, Recognition};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::{AudarConfig, AudarError, DownloadProgress, MAX_THREADS, runtime};
+use crate::{AudarConfig, AudarError, DownloadProgress, runtime};
 
 /// Audio encoder window, including any silence added around the source chunk.
 pub const MAX_AUDIO_DURATION: Duration = Duration::from_secs(30);
@@ -67,9 +67,7 @@ impl AudarRecognizer {
             .resolve(config.model_dir.as_deref(), &progress)
             .await?;
         let threads = if config.threads == 0 {
-            std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .clamp(1, MAX_THREADS)
+            tafrigh::models::available_threads()
         } else {
             config.threads
         };
@@ -137,20 +135,16 @@ impl ChunkRecognizer for AudarRecognizer {
             .reserve()
             .await
             .map_err(|_| AudarError::WorkerStopped)?;
-        let (reply, mut result) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
         permit.send(Request {
             pcm: pcm_f32(chunk),
             chunk: (chunk.index, chunk.start, chunk.end),
             reply,
             _capacity: capacity,
         });
-        // A reserved permit can send after the receiver exits; queued senders then remain
-        // alive without a worker. Observe closure too, preserving an already delivered reply.
-        let answer = tokio::select! {
-            biased;
-            answer = &mut result => answer.map_err(|_| AudarError::WorkerStopped)?,
-            () = requests.closed() => result.try_recv().map_err(|_| AudarError::WorkerStopped)?,
-        };
+        let answer = tafrigh::models::worker_reply(result, requests.closed())
+            .await
+            .ok_or(AudarError::WorkerStopped)?;
         Ok(answer?)
     }
 

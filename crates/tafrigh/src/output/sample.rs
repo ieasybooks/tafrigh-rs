@@ -70,7 +70,7 @@ pub(crate) fn write_sample(path: &Path, rows: &[SampleRow], count: usize) -> Res
             .then(a.segment.start.total_cmp(&b.segment.start))
     });
 
-    super::write_atomic(path, |out| {
+    crate::files::write_atomic(path, |out| {
         let mut writer = csv::Writer::from_writer(out);
         writer.write_record(["item", "start", "end", "text", "link", "file"])?;
         for row in picked {
