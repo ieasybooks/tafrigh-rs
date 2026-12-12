@@ -192,6 +192,24 @@ pub struct ItemReport {
     pub status: ItemStatus,
 }
 
+impl ItemReport {
+    fn announce(&self, events: &dyn Progress<Event>) {
+        let item = self.item.clone();
+        events.report(match &self.status {
+            ItemStatus::Skipped => Event::ItemSkipped { item },
+            ItemStatus::Failed(error) => Event::ItemFailed {
+                item,
+                error: error.clone(),
+            },
+            ItemStatus::Transcribed { segments, outputs } => Event::ItemFinished {
+                item,
+                segments: *segments,
+                outputs: outputs.clone(),
+            },
+        });
+    }
+}
+
 /// What happened to an item.
 #[derive(Debug, Clone)]
 pub enum ItemStatus {
@@ -263,7 +281,7 @@ impl Tafrigh {
     /// The next item starts transcribing once the current one has sent all of its audio, so its
     /// requests use the capacity the current one no longer needs while that one waits for its
     /// last answers. At most two items transcribe at once. Their progress events interleave, but
-    /// transcripts are written, and finished, failed and skipped items reported, in input order.
+    /// transcripts are saved on completion. Final events and reports remain in input order.
     ///
     /// Input and item failures are reported, not returned. The error case is reserved for
     /// problems with the run itself, such as [`Error::ToolUnavailable`]: a missing `ffmpeg` or
@@ -284,21 +302,27 @@ impl Tafrigh {
         let turns: Vec<Turn> = std::iter::repeat_with(Turn::default)
             .take(queue.len())
             .collect();
-        // Every item waits for its own turn; results come back in input order.
+        let samples = Mutex::new(SampleReservoir::new(self.sample));
         let mut items: FuturesOrdered<_> = queue
             .into_iter()
             .enumerate()
             .map(|(index, queued)| {
                 let previous = index.checked_sub(1).map(|previous| &turns[previous]);
-                self.process(queued, previous, &turns[index], &run)
+                let task = self.process(queued, previous, &turns[index], &run);
+                let samples = &samples;
+                async move {
+                    let done = task.await;
+                    self.finish_item(done, &mut samples.lock().unwrap())
+                }
             })
             .collect();
-        let mut samples = SampleReservoir::new(self.sample);
-        while let Some(done) = items.next().await {
-            report
-                .items
-                .push(self.finish_item(done, events, &mut samples)?);
+        while let Some(result) = items.next().await {
+            let result = result?;
+            result.announce(events);
+            report.items.push(result);
         }
+        drop(items);
+        let samples = samples.into_inner().unwrap();
 
         if self.sample > 0
             && report
@@ -557,14 +581,9 @@ impl Tafrigh {
         })
     }
 
-    /// Writes a transcribed item and reports how it went; only errors that should stop the
+    /// Writes a transcribed item. Only errors that should stop the
     /// whole run are returned.
-    fn finish_item(
-        &self,
-        done: Done,
-        events: &dyn Progress<Event>,
-        samples: &mut SampleReservoir,
-    ) -> Result<ItemReport> {
+    fn finish_item(&self, done: Done, samples: &mut SampleReservoir) -> Result<ItemReport> {
         let Done {
             info,
             link,
@@ -572,7 +591,6 @@ impl Tafrigh {
         } = done;
         let written = match outcome {
             Outcome::Skipped => {
-                events.report(Event::ItemSkipped { item: info.clone() });
                 return Ok(ItemReport {
                     item: info,
                     status: ItemStatus::Skipped,
@@ -586,23 +604,9 @@ impl Tafrigh {
             Outcome::Failed(err) => Err(err),
         };
         let status = match written {
-            Ok((segments, outputs)) => {
-                events.report(Event::ItemFinished {
-                    item: info.clone(),
-                    segments,
-                    outputs: outputs.clone(),
-                });
-                ItemStatus::Transcribed { segments, outputs }
-            }
+            Ok((segments, outputs)) => ItemStatus::Transcribed { segments, outputs },
             Err(err @ Error::ToolUnavailable { .. }) => return Err(err),
-            Err(err) => {
-                let error = Arc::new(err);
-                events.report(Event::ItemFailed {
-                    item: info.clone(),
-                    error: error.clone(),
-                });
-                ItemStatus::Failed(error)
-            }
+            Err(err) => ItemStatus::Failed(Arc::new(err)),
         };
         Ok(ItemReport { item: info, status })
     }
@@ -962,6 +966,14 @@ printf '%s\n' "$path"
             .build();
         let finished = Mutex::new(Vec::new());
         let collect = |event: Event| {
+            if let Event::ItemStarted { ref item, .. } = event
+                && &*item.id == "c_50"
+            {
+                assert!(
+                    dir.join("out/b_50.txt").exists(),
+                    "the second transcript should already be durable"
+                );
+            }
             if let Event::ItemFinished { item, .. } = event {
                 finished.lock().unwrap().push(item.id.to_string());
             }

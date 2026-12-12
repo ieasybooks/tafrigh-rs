@@ -349,7 +349,7 @@ With `--transcriber wit`:
 2. The speech is cut into chunks of up to 15 s by default, padded with silence, encoded as Opus at 24 kbps, and sent to Wit across all tokens. Opus requests are about a twelfth of the size of WAV, and need an ffmpeg built with libopus, as most builds are. `--wit-audio wav` sends WAV instead.
 3. When Wit returns no words for a stretch of speech, that stretch is sent again on its own (`--resend-gaps`).
 4. When requests time out or Wit returns HTTP 408 or a server error, fewer requests are sent at once, so an overloaded network or Wit gets time to recover. Successful requests raise the limit again, up to `--wit-concurrency` per token. Rate limits are handled separately, by waiting as Wit asks.
-5. The next file starts while the current one waits for its last answers. Transcripts are still written in order.
+5. The next file starts while the current one waits for its last answers. Completed transcripts reach disk immediately. Final status messages stay in input order.
 
 ## Speed and accuracy
 
