@@ -254,7 +254,7 @@ Wit audio downloads go to `--download-dir` when given, otherwise to `-o` or the 
 
 Names gain `-2`, `-3`, and so on when their destination files collide, ignoring case. Inputs are resolved before transcription so mirrored directories take precedence over conflicting transcript names. Files in different destination folders keep their names. The same placement applies to word-level and uncompacted outputs. An unusable item destination is reported as a failure while the remaining items continue.
 
-`--sample N` writes one sample CSV for the run, in `-o` or in the current directory for side-by-side mode. It uses `sample.csv`, or `sample-2.csv`, `sample-3.csv`, and so on when the path is needed by a transcript or directory.
+`--sample N` writes one sample CSV for the run, in `-o` or in the current directory for side-by-side mode. Only freshly transcribed items contribute, and a run with no successful transcriptions leaves the previous sample intact. It uses `sample.csv`, or `sample-2.csv`, `sample-3.csv`, and so on when the path is needed by a transcript or directory.
 
 To retain the flat layout from version 0.0.1, pass `--output-mode flat -o DIR` (use `-o .` for the current directory). Run `tafrigh --help` for every option.
 

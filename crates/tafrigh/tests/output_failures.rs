@@ -407,3 +407,24 @@ async fn input_is_never_reserved_as_an_output() {
     assert_text(&root.join("recording-2.txt"), "other");
     assert_text(&root.join("recording-3.txt"), "source");
 }
+
+#[tokio::test]
+async fn skipped_run_preserves_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = media(dir.path(), "talk.mp3", "text");
+    let pipe = Tafrigh::builder(RecordingTranscriber::default())
+        .output(writer())
+        .output_mode(OutputMode::Flat(dir.path().to_owned()))
+        .sample(1)
+        .skip_existing(true)
+        .build();
+    let run = || pipe.run([Input::Path(input.clone())], &NoProgress);
+    assert_eq!(run().await.unwrap().failures(), 0);
+    let path = dir.path().join("sample.csv");
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        run().await.unwrap().items[0].status,
+        ItemStatus::Skipped
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}

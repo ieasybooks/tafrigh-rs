@@ -299,7 +299,12 @@ impl Tafrigh {
                 .push(self.finish_item(done, events, &mut samples)?);
         }
 
-        if self.sample > 0 {
+        if self.sample > 0
+            && report
+                .items
+                .iter()
+                .any(|item| matches!(item.status, ItemStatus::Transcribed { .. }))
+        {
             write_sample(
                 &run.layout.lock().unwrap().sample_path()?,
                 samples.rows(),

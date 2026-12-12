@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use rand::seq::SliceRandom;
 
 use super::format::srt_timestamp;
-use crate::{Error, Result, Segment};
+use crate::{Result, Segment};
 
 /// One segment of a run, with where it came from.
 #[derive(Debug, Clone)]
@@ -70,9 +70,8 @@ pub(crate) fn write_sample(path: &Path, rows: &[SampleRow], count: usize) -> Res
             .then(a.segment.start.total_cmp(&b.segment.start))
     });
 
-    let io_err = |err: std::io::Error| Error::io(format!("writing {}", path.display()), err);
-    let mut writer = csv::Writer::from_path(path).map_err(|err| io_err(err.into()))?;
-    let write = || -> csv::Result<()> {
+    super::write_atomic(path, |out| {
+        let mut writer = csv::Writer::from_writer(out);
         writer.write_record(["item", "start", "end", "text", "link", "file"])?;
         for row in picked {
             writer.write_record([
@@ -92,8 +91,7 @@ pub(crate) fn write_sample(path: &Path, rows: &[SampleRow], count: usize) -> Res
         }
         writer.flush()?;
         Ok(())
-    };
-    write().map_err(|err| io_err(err.into()))
+    })
 }
 
 /// Adds a `t=<seconds>` parameter to web links.
