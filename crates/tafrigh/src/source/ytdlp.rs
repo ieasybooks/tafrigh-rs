@@ -172,8 +172,7 @@ impl YtDlp {
             &["--flat-playlist", "--dump-single-json", "--ignore-errors"],
             url,
         );
-        let output = self.output(command, url, Failure::UnlessOutput).await?;
-        self.items(url, &output).await
+        self.list_output(command, url).await
     }
 
     /// Runs yt-dlp with the configured extra arguments followed by `args`, and returns its
@@ -184,8 +183,7 @@ impl YtDlp {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.output(self.enforcing(args), url, Failure::Always)
-            .await
+        self.output(self.enforcing(args), url).await?.complete()
     }
 
     /// Lists the items behind `url` from a run with `args`, which must include
@@ -197,10 +195,20 @@ impl YtDlp {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .output(self.enforcing(args), url, Failure::UnlessOutput)
-            .await?;
-        self.items(url, &output).await
+        self.list_output(self.enforcing(args), url).await
+    }
+
+    async fn list_output(&self, command: Command, url: &str) -> Result<Vec<MediaItem>> {
+        let output = self.output(command, url).await?;
+        let items = self.items(url, &output.bytes).await;
+        if items.as_ref().is_ok_and(|list| !list.is_empty()) {
+            if let Some(error) = output.error {
+                self.log_once(&error.to_string());
+            }
+        } else if let Some(error) = output.error {
+            return Err(error);
+        }
+        items
     }
 
     /// Parses yt-dlp JSON metadata into items and saves it when metadata output is enabled.
@@ -208,6 +216,11 @@ impl YtDlp {
         let info: Value = serde_json::from_slice(output)
             .map_err(|err| Error::parse(format!("yt-dlp returned invalid JSON for {url}"), err))?;
 
+        if !info.is_object() {
+            return Err(Error::Source(format!(
+                "yt-dlp returned no metadata for {url}"
+            )));
+        }
         if self.save_metadata {
             let id = info
                 .get("id")
@@ -293,7 +306,7 @@ impl YtDlp {
             ],
             url,
         );
-        let output = self.output(command, url, Failure::UnlessOutput).await?;
+        let output = self.output(command, url).await?.complete()?;
         let stdout = String::from_utf8_lossy(&output);
         let path = stdout
             .lines()
@@ -334,9 +347,7 @@ impl YtDlp {
         command
     }
 
-    /// Runs `command` and returns its stdout, logging yt-dlp's warnings. A failed run becomes
-    /// an error carrying yt-dlp's last error line, unless `failure` accepts its output.
-    async fn output(&self, mut command: Command, url: &str, failure: Failure) -> Result<Vec<u8>> {
+    async fn output(&self, mut command: Command, url: &str) -> Result<DownloadOutput> {
         let output = command
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -347,20 +358,19 @@ impl YtDlp {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let diagnostics = Diagnostics::parse(&stderr);
         diagnostics.warnings.iter().for_each(|w| self.log_once(w));
-        let accepted = failure == Failure::UnlessOutput && !output.stdout.is_empty();
-        if !output.status.success() && !accepted {
+        let error = (!output.status.success() || !diagnostics.errors.is_empty()).then(|| {
             let message = diagnostics
                 .errors
                 .last()
                 .copied()
                 .or(diagnostics.last_line)
                 .unwrap_or("yt-dlp failed");
-            return Err(Error::Source(format!("{url}: {message}")));
-        }
-        // Partial failures, e.g. unavailable entries of a playlist resolved with
-        // `--ignore-errors`.
-        diagnostics.errors.iter().for_each(|e| self.log_once(e));
-        Ok(output.stdout)
+            Error::Source(format!("{url}: {message}"))
+        });
+        Ok(DownloadOutput {
+            bytes: output.stdout,
+            error,
+        })
     }
 
     fn log_once(&self, message: &str) {
@@ -375,13 +385,18 @@ impl YtDlp {
     }
 }
 
-/// When a yt-dlp run that exited with an error fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
-    Always,
-    /// Unless it printed something, such as the available entries of a playlist with
-    /// unavailable ones (`--ignore-errors`).
-    UnlessOutput,
+struct DownloadOutput {
+    bytes: Vec<u8>,
+    error: Option<Error>,
+}
+
+impl DownloadOutput {
+    fn complete(self) -> Result<Vec<u8>> {
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(self.bytes),
+        }
+    }
 }
 
 /// The parts of yt-dlp's stderr worth reporting.
@@ -574,6 +589,40 @@ ERROR: [youtube] b: Video unavailable
         assert_eq!(
             serde_json::from_slice::<Value>(&saved).unwrap()["id"],
             "list"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn errors_need_usable_playlist_entries() {
+        let yt = YtDlp::new(".").program("sh");
+        for (body, exit) in [
+            ("null", 1),
+            (r#"{"entries":[]}"#, 0),
+            (r#"{"entries":[null]}"#, 1),
+        ] {
+            let script = format!("echo '{body}'; echo 'ERROR: HTTP 404' >&2; exit {exit}");
+            assert!(yt.list(["-c", &script], "url").await.is_err());
+        }
+        assert_eq!(
+            yt.list(["-c", r#"echo '{"entries":[]}'"#], "url")
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            yt.list(
+                [
+                    "-c",
+                    r#"echo '{"entries":[null,{"id":"ok","url":"u"}]}';exit 1"#
+                ],
+                "url"
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
         );
     }
 
