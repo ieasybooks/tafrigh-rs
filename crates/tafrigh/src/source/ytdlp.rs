@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,8 +9,89 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{Media, MediaItem, is_media_path};
+use super::{Media, MediaItem};
 use crate::{Error, Result};
+use sha2::{Digest, Sha256};
+
+struct DownloadCache(PathBuf);
+
+impl DownloadCache {
+    fn new(dir: &Path, url: &str, args: &[String]) -> Self {
+        let key = Sha256::digest(serde_json::to_vec(&(url, args)).expect("string array"));
+        let mut name = String::from(".tafrigh-");
+        for byte in key {
+            write!(name, "{byte:02x}").expect("string");
+        }
+        name.push_str(".download");
+        Self(dir.join(name))
+    }
+
+    async fn lookup(&self) -> Option<PathBuf> {
+        let bytes = tokio::fs::read(&self.0).await.ok()?;
+        let (path, expected): (PathBuf, [u8; 32]) = serde_json::from_slice(&bytes).ok()?;
+        let path = path.canonicalize().ok()?;
+        let root = self.0.parent()?.canonicalize().ok()?;
+        if !path.starts_with(root) || !path.is_file() {
+            return None;
+        }
+        (audio_hash(&path).await.ok()? == expected).then_some(path)
+    }
+
+    async fn record(&self, path: &Path) {
+        let store = async {
+            let digest = audio_hash(path).await?;
+            let mut file =
+                tempfile::NamedTempFile::new_in(self.0.parent().expect("cache directory"))?;
+            serde_json::to_writer(&mut file, &(path.canonicalize()?, digest))?;
+            file.persist(&self.0)?;
+            Ok::<_, std::io::Error>(())
+        };
+        if let Err(error) = store.await {
+            tracing::warn!(%error, "could not cache downloaded audio");
+        }
+    }
+}
+
+async fn audio_hash(path: &Path) -> std::io::Result<[u8; 32]> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut hash = Sha256::new();
+        let mut input = BufReader::new(std::fs::File::open(path)?);
+        loop {
+            let buf = input.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            hash.update(buf);
+            let n = buf.len();
+            input.consume(n);
+        }
+        Ok(hash.finalize().into())
+    })
+    .await?
+}
+
+fn publish_download(source: &Path, target: &Path) -> Result<PathBuf> {
+    let error = |e| Error::io(format!("saving {}", target.display()), e);
+    std::fs::create_dir_all(target.parent().expect("download directory")).map_err(error)?;
+    let mut path = target.to_owned();
+    for suffix in 2.. {
+        match std::fs::hard_link(source, &path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut stem = target.file_stem().unwrap_or_default().to_owned();
+                stem.push(format!("-{suffix}"));
+                if let Some(ext) = target.extension() {
+                    stem.push(".");
+                    stem.push(ext);
+                }
+                path = target.with_file_name(stem);
+            }
+            Err(e) => return Err(error(e)),
+        }
+    }
+    unreachable!()
+}
 
 /// Resolves and downloads URLs with the `yt-dlp` executable.
 ///
@@ -183,14 +266,21 @@ impl YtDlp {
             Media::File(path) => return Ok(path.clone()),
             Media::Remote { url } => url,
         };
-        if let Some(existing) = self.existing_download(&item.id) {
-            return Ok(existing);
-        }
+
         tokio::fs::create_dir_all(&self.download_dir)
             .await
             .map_err(|err| Error::io(format!("creating {}", self.download_dir.display()), err))?;
-        let template = self.download_dir.join("%(id)s.%(ext)s");
-        let template = template.to_string_lossy();
+        let cache = DownloadCache::new(&self.download_dir, url, &self.args);
+        if let Some(path) = cache.lookup().await {
+            return Ok(path);
+        }
+        // yt-dlp itself reuses files by name. Give it an empty directory on cache misses.
+        let staging = tempfile::tempdir_in(&self.download_dir)
+            .map_err(|e| Error::io("staging audio download", e))?;
+        let template = format!(
+            "{}/%(id)s.%(ext)s",
+            staging.path().to_string_lossy().replace('%', "%%")
+        );
         let command = self.with_defaults(
             &[
                 "-f",
@@ -215,17 +305,21 @@ impl YtDlp {
             .map(PathBuf::from)
             .filter(|path| path.is_file())
             .ok_or_else(|| Error::Source(format!("yt-dlp did not produce a file for {url}")))?;
-        Ok(path)
-    }
-
-    fn existing_download(&self, id: &str) -> Option<PathBuf> {
-        let entries = std::fs::read_dir(&self.download_dir).ok()?;
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.file_stem().is_some_and(|stem| stem == id) && is_media_path(path))
-            .collect();
-        found.sort();
-        found.into_iter().next()
+        let relative = path
+            .canonicalize()
+            .and_then(|p| {
+                Ok(p.strip_prefix(staging.path().canonicalize()?)
+                    .ok()
+                    .map(Path::to_owned))
+            })
+            .map_err(|e| Error::io("locating downloaded audio", e))?;
+        let Some(relative) = relative else {
+            // Explicit yt-dlp output templates own their own placement and caching.
+            return Ok(path);
+        };
+        let destination = publish_download(&path, &self.download_dir.join(relative))?;
+        cache.record(&destination).await;
+        Ok(destination)
     }
 
     /// yt-dlp on `url` with `defaults` that the configured extra arguments may override.
@@ -438,6 +532,32 @@ ERROR: [youtube] b: Video unavailable
             matches!(resolved, Error::ToolUnavailable { .. }),
             "{resolved:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn only_reuse_unchanged_audio_from_the_same_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("talk.1.wav");
+        let new = dir.path().join("fresh.wav");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let published = publish_download(&new, &file).unwrap();
+        assert_eq!(published, dir.path().join("talk.1-2.wav"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        let cache = DownloadCache::new(dir.path(), "https://a/talk", &[]);
+        cache.record(&published).await;
+        assert_eq!(
+            cache.lookup().await,
+            Some(published.canonicalize().unwrap())
+        );
+        assert!(
+            DownloadCache::new(dir.path(), "https://b/talk", &[])
+                .lookup()
+                .await
+                .is_none()
+        );
+        std::fs::write(&published, b"bad").unwrap();
+        assert!(cache.lookup().await.is_none());
     }
 
     #[test]

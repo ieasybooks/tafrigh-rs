@@ -10,7 +10,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 pub(crate) use local::discover_local;
-use local::is_media_path;
 pub use ytdlp::YtDlp;
 
 /// Something to transcribe, as given by the user.
