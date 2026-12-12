@@ -14,14 +14,20 @@ pub const MODEL_REVISION: &str = "11a54d6895f94cce78d0ece142b8e552e7822539";
 pub const V2_MODEL_REVISION: &str = "c5ee570b152bafdede71a08da15a10526d889209";
 /// Immutable revision of the Cohere Transcribe 2.0 Nano GGUF distribution.
 pub const V2_NANO_MODEL_REVISION: &str = "e964315c3683c5c767418452ccce0819f455ac11";
+/// NAMAA's Cohere Speech Tashkeel 3 checkpoint.
+pub const TASHKEEL_MODEL_REVISION: &str = "a705b758835af534ed92b571f6a57a12ebc08885";
+/// NAMAA's Cohere Speech Tashkeel 3 Nano checkpoint.
+pub const TASHKEEL_NANO_MODEL_REVISION: &str = "9db3733e3000b2fee2e6971f471c455cc86888a1";
 
 enum Family {
     V1,
     V2,
     V2Nano,
+    Tashkeel,
+    TashkeelNano,
 }
 
-/// Cohere Transcribe Arabic 07-2026 (V1), 2.0 (V2) and 2.0 Nano, each in six precisions.
+/// Cohere Transcribe V1, V2 and Nano in six precisions, and NAMAA's Arabic fine-tunes in BF16.
 /// V1 `Q8_0` is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelVariant {
@@ -62,11 +68,15 @@ pub enum ModelVariant {
     V2NanoQ5KM,
     /// V2 Nano, mixed four-bit K quantization.
     V2NanoQ4KM,
+    /// NAMAA Cohere Speech Tashkeel 3, direct Arabic transcription with diacritics.
+    V2TashkeelBf16,
+    /// NAMAA Cohere Speech Tashkeel 3 Nano, direct Arabic transcription with diacritics.
+    V2NanoTashkeelBf16,
 }
 
 impl ModelVariant {
     /// All supported variants in decreasing precision order within each family.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::Bf16,
         Self::F16,
         Self::Q8,
@@ -85,6 +95,8 @@ impl ModelVariant {
         Self::V2NanoQ6K,
         Self::V2NanoQ5KM,
         Self::V2NanoQ4KM,
+        Self::V2TashkeelBf16,
+        Self::V2NanoTashkeelBf16,
     ];
 
     /// Name accepted by model selection.
@@ -108,6 +120,8 @@ impl ModelVariant {
             Self::V2NanoQ6K => "v2-nano-q6_k",
             Self::V2NanoQ5KM => "v2-nano-q5_k_m",
             Self::V2NanoQ4KM => "v2-nano-q4_k_m",
+            Self::V2TashkeelBf16 => "v2-tashkeel-bf16",
+            Self::V2NanoTashkeelBf16 => "v2-nano-tashkeel-bf16",
         }
     }
 
@@ -123,20 +137,29 @@ impl ModelVariant {
             | Self::V2NanoQ6K
             | Self::V2NanoQ5KM
             | Self::V2NanoQ4KM => Family::V2Nano,
+            Self::V2TashkeelBf16 => Family::Tashkeel,
+            Self::V2NanoTashkeelBf16 => Family::TashkeelNano,
         }
     }
 
     /// Whether this uses the Cohere Transcribe 2.0 architecture, including Nano.
     pub fn is_v2(self) -> bool {
-        matches!(self.family(), Family::V2 | Family::V2Nano)
+        !matches!(self.family(), Family::V1)
     }
 
-    /// Hugging Face repository of this variant's GGUF distribution.
+    /// Whether this variant generates Arabic text with diacritics in one pass.
+    pub fn is_tashkeel(self) -> bool {
+        matches!(self.family(), Family::Tashkeel | Family::TashkeelNano)
+    }
+
+    /// Hugging Face repository of this variant's weights.
     pub fn repository(self) -> &'static str {
         match self.family() {
             Family::V1 => "handy-computer/cohere-transcribe-arabic-07-2026-gguf",
             Family::V2 => "handy-computer/cohere-transcribe-2.0-gguf",
             Family::V2Nano => "handy-computer/cohere-transcribe-2.0-nano-gguf",
+            Family::Tashkeel => "NAMAA-Space/Cohere-Speech-Tashkeel-3",
+            Family::TashkeelNano => "NAMAA-Space/Cohere-Speech-Tashkeel-3-Nano",
         }
     }
 
@@ -146,6 +169,8 @@ impl ModelVariant {
             Family::V1 => MODEL_REVISION,
             Family::V2 => V2_MODEL_REVISION,
             Family::V2Nano => V2_NANO_MODEL_REVISION,
+            Family::Tashkeel => TASHKEEL_MODEL_REVISION,
+            Family::TashkeelNano => TASHKEEL_NANO_MODEL_REVISION,
         }
     }
 
@@ -155,10 +180,13 @@ impl ModelVariant {
             Family::V1 => "cohere-transcribe-arabic-07-2026",
             Family::V2 => "cohere-transcribe-2.0",
             Family::V2Nano => "cohere-transcribe-2.0-nano",
+            Family::Tashkeel => "cohere-speech-tashkeel-3",
+            Family::TashkeelNano => "cohere-speech-tashkeel-3-nano",
         }
     }
 
-    /// Pinned size and SHA-256 for this variant at its [`Self::revision`].
+    /// Pinned download size and SHA-256 at [`Self::revision`]. Tashkeel downloads
+    /// Safetensors and converts to GGUF once, during [`ModelSource::resolve`].
     pub fn metadata(self) -> ModelMetadata {
         let (filename, sha256, size) = match self {
             Self::Bf16 => (
@@ -251,6 +279,8 @@ impl ModelVariant {
                 "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
                 334_728_224,
             ),
+            Self::V2TashkeelBf16 => return crate::tashkeel::FULL.source,
+            Self::V2NanoTashkeelBf16 => return crate::tashkeel::NANO.source,
         };
         ModelMetadata {
             filename,
@@ -351,6 +381,9 @@ impl ModelSource {
             Self::Variant(variant) => {
                 let folder = model_folder(model_dir, variant.folder())?;
                 let base_url = hugging_face(variant.repository(), variant.revision());
+                if variant.is_tashkeel() {
+                    return crate::tashkeel::resolve(*variant, &folder, &base_url, progress).await;
+                }
                 Ok(download(&folder, variant.metadata(), &base_url, progress).await?)
             }
         }
@@ -367,7 +400,11 @@ mod tests {
         for variant in ModelVariant::ALL {
             assert_eq!(variant.name().parse::<ModelVariant>().unwrap(), variant);
             let metadata = variant.metadata();
-            assert_eq!(Path::new(metadata.filename).extension().unwrap(), "gguf");
+            if variant.is_tashkeel() {
+                assert_eq!(metadata.filename, "model.safetensors");
+            } else {
+                assert_eq!(Path::new(metadata.filename).extension().unwrap(), "gguf");
+            }
             assert_eq!(metadata.sha256.len(), 64);
             assert!(metadata.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             if variant.name().starts_with("v2-nano-") {
@@ -379,16 +416,35 @@ mod tests {
         assert!("q3".parse::<ModelVariant>().is_err());
         assert!("v2".parse::<ModelVariant>().is_err());
         assert!("v2-nano".parse::<ModelVariant>().is_err());
-        assert_eq!(ModelVariant::ALL.iter().filter(|v| v.is_v2()).count(), 12);
+        assert_eq!(ModelVariant::ALL.iter().filter(|v| v.is_v2()).count(), 14);
         for variant in ModelVariant::ALL {
             assert_eq!(variant.is_v2(), variant.name().starts_with("v2-"));
             assert_eq!(
-                variant.is_v2(),
+                variant.is_v2() && !variant.is_tashkeel(),
                 variant
                     .metadata()
                     .filename
                     .starts_with("cohere-transcribe-2.0-")
             );
+        }
+    }
+
+    #[test]
+    fn tashkeel_variants_use_distinct_namaa_checkpoints() {
+        for (name, suffix, revision) in [
+            ("v2-tashkeel-bf16", "", TASHKEEL_MODEL_REVISION),
+            (
+                "v2-nano-tashkeel-bf16",
+                "-Nano",
+                TASHKEEL_NANO_MODEL_REVISION,
+            ),
+        ] {
+            let variant = name.parse::<ModelVariant>().unwrap();
+            assert!(variant.is_v2() && variant.is_tashkeel());
+            let model = format!("Cohere-Speech-Tashkeel-3{suffix}");
+            assert_eq!(variant.repository(), format!("NAMAA-Space/{model}"));
+            assert_eq!(variant.revision(), revision);
+            assert_eq!(variant.folder(), model.to_ascii_lowercase());
         }
     }
 

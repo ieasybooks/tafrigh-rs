@@ -71,6 +71,22 @@ async fn aligns_arabic_words_when_v2_model_is_configured() {
         eprintln!("skipping word timing test; set TAFRIGH_TEST_COHERE_V2_MODEL");
         return;
     };
+    check_words(config, false).await;
+}
+
+#[tokio::test]
+async fn tashkeel_preserves_diacritics_in_timed_words() {
+    for variable in [
+        "TAFRIGH_TEST_TASHKEEL_MODEL",
+        "TAFRIGH_TEST_TASHKEEL_NANO_MODEL",
+    ] {
+        if let Some(config) = config(variable) {
+            check_words(config, true).await;
+        }
+    }
+}
+
+async fn check_words(config: CohereConfig, diacritics: bool) {
     let recognizer = CohereRecognizer::load_with_word_timings(config, |_| {})
         .await
         .unwrap();
@@ -81,6 +97,13 @@ async fn aligns_arabic_words_when_v2_model_is_configured() {
         let Recognition { utterances } = result.unwrap();
         assert_eq!(utterances.len(), 1);
         let utterance = &utterances[0];
+        if diacritics {
+            let marks = utterance
+                .text
+                .chars()
+                .filter(|c| ('\u{064b}'..='\u{0652}').contains(c));
+            assert!(marks.count() >= 3, "{}", utterance.text);
+        }
         assert_ne!(utterance.words, []);
         let mut previous = 0.0;
         for word in &utterance.words {

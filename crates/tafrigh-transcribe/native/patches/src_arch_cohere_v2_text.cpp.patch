@@ -1,0 +1,29 @@
+--- a/src/arch/cohere_v2/text.cpp
++++ b/src/arch/cohere_v2/text.cpp
+@@ -1093,7 +1093,8 @@
+ void TextProcessor::map_to_ctc_labels(const std::string &    text,
+                                       const std::string &    language,
+                                       std::vector<CtcWord> & words,
+-                                      bool &                 label_error) const {
++                                      bool &                 label_error,
++                                      bool                   strip_tashkeel) const {
+     words.clear();
+     label_error                                = false;
+     const std::vector<int32_t>        ids      = encode(text);
+@@ -1110,7 +1111,15 @@
+     for (const auto & g : groups) {
+         CtcWord w;
+         w.text                 = tokens_to_string(g.data(), g.size());
+-        const std::string norm = normalize_ctc_text(w.text, true, language);
++        std::string norm       = normalize_ctc_text(w.text, true, language);
++        if (strip_tashkeel) {
++            // NAMAA's alignment head expects plain words. Keep w.text for display.
++            auto cps = to_cps(norm);
++            cps.erase(std::remove_if(cps.begin(), cps.end(), [](uint32_t c) {
++                return (c >= 0x064B && c <= 0x0652) || c == 0x0670;
++            }), cps.end());
++            norm = from_cps(cps);
++        }
+         if (!norm.empty()) {
+             for (int32_t id : encode(norm)) {
+                 const int32_t label = token_to_label_[id];

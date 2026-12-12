@@ -68,6 +68,17 @@ transcribe.cpp's [V2 model page](https://github.com/handy-computer/transcribe.cp
 
 Models are kept in `tafrigh/models` in the user cache folder: `$XDG_CACHE_HOME` or `~/.cache` on Linux, and `~/Library/Caches` on macOS. Use `--model-dir` to keep them elsewhere, or pass a local `.gguf` file to `--model`.
 
+### Arabic with tashkeel
+
+Choose [NAMAA Cohere Speech Tashkeel 3](https://huggingface.co/NAMAA-Space/Cohere-Speech-Tashkeel-3) or [Tashkeel 3 Nano](https://huggingface.co/NAMAA-Space/Cohere-Speech-Tashkeel-3-Nano) to generate Arabic letters and diacritics in one pass. Both use NAMAA's direct mode and accept only Arabic (`-l ar`, the default). The model chooses the words itself, so its transcription can differ from regular Cohere V2, particularly in conversation. Word timings are optional and preserve the marks.
+
+```sh
+tafrigh lecture.mp3 --transcriber cohere --model v2-tashkeel-bf16 -f txt,srt
+tafrigh lecture.mp3 --transcriber cohere --model v2-nano-tashkeel-bf16 -f json --words
+```
+
+On first use, tafrigh downloads the selected NAMAA checkpoint, verifies its SHA-256 and converts it locally to GGUF. Allow about 8.7 GB of free space for the full model or 1.9 GB for Nano during conversion. The cache keeps only the converted model (4.34 GB or 942 MB). Subsequent runs can use it offline. No Python installation or separate base model is needed.
+
 ### GPUs
 
 `--device auto`, the default, uses the GPU this build supports when it works, and the CPU otherwise. `--device cpu` forces the CPU, `--device gpu` fails without a GPU, and `--device gpu:N` picks one of several GPUs, counting from 0. A log line at the start shows where the model runs.
@@ -434,7 +445,7 @@ CUDA builds need the NVIDIA CUDA toolkit and its runtime libraries. CMake locate
 
 Concurrent Cohere calls share one session and collect into batches up to `CohereConfig::batch_size` (8 by default); a partial batch flushes after `batch_wait` (10 ms). CPU runs one request at a time. A larger GPU batch needs more memory and can change numerical results. When the model repeats itself or reaches its token limit, the chunk keeps the text produced until then (transcribe.cpp drops the repeats, for V2 through tafrigh's runtime patch) and a warning is logged. The small `cargo run -p tafrigh-cohere --release --example transcribe -- MODEL.gguf OUTPUT_DIR INPUT...` example writes text for files and folders using Silero and the core pipeline; add `--device gpu`, `--batch-size 8`, `--threads 4`, or `--chunk-seconds 30 --merge` to compare settings.
 
-Model names are `bf16`, `f16`, `q8_0` (the default), `q6_k`, `q5_k_m` and `q4_k_m` for V1. Use the same names with a `v2-` prefix for V2 or `v2-nano-` for Nano. `CohereConfig::default()` selects V1 Q8_0; `CohereConfig::new("/path/to/model.gguf")` uses an existing file directly. The [model repositories](#models) are pinned at `MODEL_REVISION`, `V2_MODEL_REVISION` and `V2_NANO_MODEL_REVISION`, with each file's SHA-256 and size pinned in code. Weights are Apache-2.0 and are not bundled in binaries.
+Model names are `bf16`, `f16`, `q8_0` (the default), `q6_k`, `q5_k_m` and `q4_k_m` for V1. Use the same names with a `v2-` prefix for V2 or `v2-nano-` for Nano. For [Arabic with tashkeel](#arabic-with-tashkeel), use `CohereConfig::new("v2-tashkeel-bf16")` or `CohereConfig::new("v2-nano-tashkeel-bf16")`. `CohereConfig::default()` selects V1 Q8_0. `CohereConfig::new("/path/to/model.gguf")` uses an existing file directly. Each variant pins the [model repository](#models) revision, download SHA-256 and size. Weights are Apache-2.0 and are not bundled in binaries.
 
 On CPU and Metal, the native runtime can memory-map model weights. Keep the model file unchanged while tafrigh uses it; replace it through a new file and rename instead of overwriting it in place. The built-in downloader already writes a temporary file and renames it.
 

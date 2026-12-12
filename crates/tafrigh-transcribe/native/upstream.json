@@ -36,6 +36,14 @@
     {
       "path": "src/arch/cohere_v2/model.cpp",
       "patch": "patches/src_arch_cohere_v2_model.cpp.patch"
+    },
+    {
+      "path": "src/arch/cohere_v2/text.cpp",
+      "patch": "patches/src_arch_cohere_v2_text.cpp.patch"
+    },
+    {
+      "path": "src/arch/cohere_v2/text.h",
+      "patch": "patches/src_arch_cohere_v2_text.h.patch"
     }
   ]
 }

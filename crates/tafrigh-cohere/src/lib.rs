@@ -1,10 +1,11 @@
 //! Local [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026)
-//! (V1), [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2)
-//! and [2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+//! (V1), [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2),
+//! [2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) and NAMAA Tashkeel 3
 //! speech recognition through transcribe.cpp.
 //!
 //! [`CohereRecognizer`] implements [`tafrigh::ChunkRecognizer`]. It accepts mono 16 kHz
-//! PCM chunks and returns punctuated Arabic or English text. For V2 and Nano, use
+//! PCM chunks and returns punctuated Arabic or English text. The two NAMAA variants
+//! generate Arabic letters and diacritics together. For V2 and Nano, use
 //! [`CohereRecognizer::load_with_word_timings`] to request word alignment. Decoding,
 //! Silero VAD, padding and output formats stay in tafrigh. Each recognized chunk becomes
 //! one segment. Chunks including padding must not exceed [`MAX_AUDIO_DURATION`] (31 seconds).
@@ -36,11 +37,13 @@ mod config;
 mod error;
 mod model;
 mod recognizer;
+mod tashkeel;
 
 pub use config::{CohereConfig, Language, MAX_BATCH_SIZE};
 pub use error::CohereError;
 pub use model::{
-    DownloadProgress, MODEL_REVISION, ModelMetadata, ModelSource, ModelVariant, V2_MODEL_REVISION,
+    DownloadProgress, MODEL_REVISION, ModelMetadata, ModelSource, ModelVariant,
+    TASHKEEL_MODEL_REVISION, TASHKEEL_NANO_MODEL_REVISION, V2_MODEL_REVISION,
     V2_NANO_MODEL_REVISION,
 };
 pub use recognizer::{CohereRecognizer, MAX_AUDIO_DURATION};

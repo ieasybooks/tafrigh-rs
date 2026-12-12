@@ -508,6 +508,14 @@ fn cohere_rejects_unusable_options_before_loading_a_model() {
             vec!["-l", "fr"],
             "expected ar or en with --transcriber cohere",
         ),
+        (
+            vec!["--model", "v2-tashkeel-bf16", "-l", "en"],
+            "NAMAA Tashkeel models only support Arabic (ar)",
+        ),
+        (
+            vec!["--model", "v2-nano-tashkeel-bf16", "-l", "en"],
+            "NAMAA Tashkeel models only support Arabic (ar)",
+        ),
         (vec!["--device", "tpu"], "expected auto, cpu, gpu or gpu:N"),
         (vec!["--device", "gpu:"], "expected auto, cpu, gpu or gpu:N"),
         (vec!["--cohere-batch-size", "0"], "must be between 1 and 64"),
@@ -521,7 +529,7 @@ fn cohere_rejects_unusable_options_before_loading_a_model() {
         ),
         (
             vec!["--model", "missing.gguf"],
-            "expected a variant (bf16, f16, q8_0, q6_k, q5_k_m, q4_k_m, v2-bf16, v2-f16, v2-q8_0, v2-q6_k, v2-q5_k_m, v2-q4_k_m, v2-nano-bf16, v2-nano-f16, v2-nano-q8_0, v2-nano-q6_k, v2-nano-q5_k_m, v2-nano-q4_k_m) or an existing .gguf file",
+            "expected a variant (bf16, f16, q8_0, q6_k, q5_k_m, q4_k_m, v2-bf16, v2-f16, v2-q8_0, v2-q6_k, v2-q5_k_m, v2-q4_k_m, v2-nano-bf16, v2-nano-f16, v2-nano-q8_0, v2-nano-q6_k, v2-nano-q5_k_m, v2-nano-q4_k_m, v2-tashkeel-bf16, v2-nano-tashkeel-bf16) or an existing .gguf file",
         ),
         (
             vec!["--max-chunk", "32"],
