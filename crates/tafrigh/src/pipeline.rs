@@ -13,7 +13,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::error::task_result;
 use crate::event::{Event, ItemInfo, Progress, TranscribeEvent};
 use crate::output::{
-    Layout, OutputMode, OutputWriter, SampleReservoir, SampleRow, Target, unique_name, write_sample,
+    Layout, OutputMode, OutputWriter, SampleReservoir, SampleRow, Target, unique_name,
 };
 use crate::source::{Input, Media, MediaItem, YtDlp, discover_local};
 use crate::{CaptionProvider, Error, Result, Segment, Transcriber};
@@ -353,11 +353,8 @@ impl Tafrigh {
                 .iter()
                 .any(|item| matches!(item.status, ItemStatus::Transcribed { .. }))
         {
-            write_sample(
-                &run.layout.lock().unwrap().sample_path()?,
-                samples.rows(),
-                self.sample,
-            )?;
+            let path = run.layout.lock().unwrap().sample_path()?;
+            samples.write(&path)?;
         }
         Ok(report)
     }
@@ -523,15 +520,17 @@ impl Tafrigh {
 
     /// Starts downloading a remote item ahead of its turn, unless it will not be transcribed.
     fn prefetch(&self, item: &MediaItem, destination: &Destination) -> Option<PrefetchedDownload> {
+        if matches!(self.backend, Backend::Captions(_))
+            || !matches!(item.media, Media::Remote { .. })
+        {
+            return None;
+        }
         let needed = match destination {
             Destination::Planned(target) => !self.complete(target),
             Destination::AfterDownload => true,
             Destination::Unusable(_) => false,
         };
-        if !needed
-            || matches!(self.backend, Backend::Captions(_))
-            || !matches!(item.media, Media::Remote { .. })
-        {
+        if !needed {
             return None;
         }
         let ytdlp = self.ytdlp.clone();

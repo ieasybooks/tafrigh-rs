@@ -22,9 +22,19 @@ pub const TASHKEEL_NANO_MODEL_REVISION: &str = "9db3733e3000b2fee2e6971f471c455c
 struct Family {
     repository: &'static str,
     revision: &'static str,
+    /// Cache folder shared by every precision of this model.
     folder: &'static str,
     v2: bool,
-    conversion: Option<&'static tashkeel::Layout>,
+}
+
+enum Weights {
+    Gguf(ModelMetadata),
+    Tashkeel(&'static tashkeel::Layout),
+}
+
+struct Distribution {
+    family: &'static Family,
+    weights: Weights,
 }
 
 impl Family {
@@ -33,15 +43,22 @@ impl Family {
         filename: &'static str,
         sha256: &'static str,
         size: u64,
-    ) -> (&'static Self, ModelMetadata) {
-        (
-            self,
-            ModelMetadata {
+    ) -> Distribution {
+        Distribution {
+            family: self,
+            weights: Weights::Gguf(ModelMetadata {
                 filename,
                 sha256,
                 size,
-            },
-        )
+            }),
+        }
+    }
+
+    fn tashkeel(&'static self, layout: &'static tashkeel::Layout) -> Distribution {
+        Distribution {
+            family: self,
+            weights: Weights::Tashkeel(layout),
+        }
     }
 }
 
@@ -50,7 +67,6 @@ const V1: Family = Family {
     revision: MODEL_REVISION,
     folder: "cohere-transcribe-arabic-07-2026",
     v2: false,
-    conversion: None,
 };
 
 const V2: Family = Family {
@@ -58,7 +74,6 @@ const V2: Family = Family {
     revision: V2_MODEL_REVISION,
     folder: "cohere-transcribe-2.0",
     v2: true,
-    conversion: None,
 };
 
 const V2_NANO: Family = Family {
@@ -66,7 +81,6 @@ const V2_NANO: Family = Family {
     revision: V2_NANO_MODEL_REVISION,
     folder: "cohere-transcribe-2.0-nano",
     v2: true,
-    conversion: None,
 };
 
 const TASHKEEL: Family = Family {
@@ -74,7 +88,6 @@ const TASHKEEL: Family = Family {
     revision: TASHKEEL_MODEL_REVISION,
     folder: "cohere-speech-tashkeel-3",
     v2: true,
-    conversion: Some(&tashkeel::FULL),
 };
 
 const TASHKEEL_NANO: Family = Family {
@@ -82,7 +95,6 @@ const TASHKEEL_NANO: Family = Family {
     revision: TASHKEEL_NANO_MODEL_REVISION,
     folder: "cohere-speech-tashkeel-3-nano",
     v2: true,
-    conversion: Some(&tashkeel::NANO),
 };
 
 /// Cohere Transcribe V1, V2 and Nano in six precisions, and NAMAA's Arabic fine-tunes in BF16.
@@ -185,36 +197,34 @@ impl ModelVariant {
 
     /// Whether this uses the Cohere Transcribe 2.0 architecture, including Nano.
     pub fn is_v2(self) -> bool {
-        self.distribution().0.v2
+        self.distribution().family.v2
     }
 
     /// Whether this variant generates Arabic text with diacritics in one pass.
     pub fn is_tashkeel(self) -> bool {
-        self.distribution().0.conversion.is_some()
+        matches!(self.distribution().weights, Weights::Tashkeel(_))
     }
 
     /// Hugging Face repository of this variant's weights.
     pub fn repository(self) -> &'static str {
-        self.distribution().0.repository
+        self.distribution().family.repository
     }
 
     /// Pinned repository revision for this model.
     pub fn revision(self) -> &'static str {
-        self.distribution().0.revision
-    }
-
-    /// Cache folder shared by every precision of this model.
-    fn folder(self) -> &'static str {
-        self.distribution().0.folder
+        self.distribution().family.revision
     }
 
     /// Pinned download size and SHA-256 at [`Self::revision`]. Tashkeel downloads
     /// Safetensors and converts to GGUF once, during [`ModelSource::resolve`].
     pub fn metadata(self) -> ModelMetadata {
-        self.distribution().1
+        match self.distribution().weights {
+            Weights::Gguf(metadata) => metadata,
+            Weights::Tashkeel(layout) => layout.source,
+        }
     }
 
-    fn distribution(self) -> (&'static Family, ModelMetadata) {
+    fn distribution(self) -> Distribution {
         match self {
             Self::Bf16 => V1.gguf(
                 "cohere-transcribe-arabic-07-2026-BF16.gguf",
@@ -306,8 +316,8 @@ impl ModelVariant {
                 "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
                 334_728_224,
             ),
-            Self::V2TashkeelBf16 => (&TASHKEEL, tashkeel::FULL.source),
-            Self::V2NanoTashkeelBf16 => (&TASHKEEL_NANO, tashkeel::NANO.source),
+            Self::V2TashkeelBf16 => TASHKEEL.tashkeel(&tashkeel::FULL),
+            Self::V2NanoTashkeelBf16 => TASHKEEL_NANO.tashkeel(&tashkeel::NANO),
         }
     }
 }
@@ -401,13 +411,17 @@ impl ModelSource {
         match self {
             Self::Local(path) => Ok(path.clone()),
             Self::Variant(variant) => {
-                let folder = model_folder(model_dir, variant.folder())?;
-                let (family, metadata) = variant.distribution();
+                let Distribution { family, weights } = variant.distribution();
+                let folder = model_folder(model_dir, family.folder)?;
                 let base_url = hugging_face(family.repository, family.revision);
-                if let Some(layout) = family.conversion {
-                    return tashkeel::resolve(layout, &folder, &base_url, progress).await;
+                match weights {
+                    Weights::Gguf(metadata) => {
+                        Ok(download(&folder, metadata, &base_url, progress).await?)
+                    }
+                    Weights::Tashkeel(layout) => {
+                        tashkeel::resolve(layout, &folder, &base_url, progress).await
+                    }
                 }
-                Ok(download(&folder, metadata, &base_url, progress).await?)
             }
         }
     }
@@ -467,7 +481,10 @@ mod tests {
             let model = format!("Cohere-Speech-Tashkeel-3{suffix}");
             assert_eq!(variant.repository(), format!("NAMAA-Space/{model}"));
             assert_eq!(variant.revision(), revision);
-            assert_eq!(variant.folder(), model.to_ascii_lowercase());
+            assert_eq!(
+                variant.distribution().family.folder,
+                model.to_ascii_lowercase()
+            );
         }
     }
 
@@ -484,7 +501,10 @@ mod tests {
                 "handy-computer/cohere-transcribe-2.0-nano-gguf"
             );
             assert_eq!(variant.revision(), V2_NANO_MODEL_REVISION);
-            assert_eq!(variant.folder(), "cohere-transcribe-2.0-nano");
+            assert_eq!(
+                variant.distribution().family.folder,
+                "cohere-transcribe-2.0-nano"
+            );
             assert_eq!(
                 variant.metadata().filename,
                 format!(

@@ -14,7 +14,7 @@ use compact::compact;
 pub use format::{BuiltinFormat, Format};
 pub use layout::OutputMode;
 pub(crate) use layout::{Layout, Target, unique_name};
-pub(crate) use sample::{SampleReservoir, SampleRow, write_sample};
+pub(crate) use sample::{SampleReservoir, SampleRow};
 
 use crate::{Error, Result, Segment};
 

@@ -497,7 +497,9 @@ The Rust version is pinned in `rust-toolchain.toml`. Run `mise install` from the
 
 ffmpeg tracks the latest stable release, while yt-dlp tracks the latest [official nightly build](https://github.com/yt-dlp/yt-dlp#update-channels), including prereleases, through a mise backend alias. Run `mise upgrade ffmpeg yt-dlp` to update installed copies; the other tools keep their configured version requirements. CI installs the same media tools through mise.
 
-The root package is `tafrigh-cli`, with its source in `src/`. The libraries in the table above live under `crates/`. All ten packages are workspace members and are selected by default when running Cargo from the root. Cohere builds require CMake and a C++ compiler; tests use a real model only when `TAFRIGH_TEST_COHERE_MODEL=/path/to/model.gguf` is set. See [AGENTS.md](../AGENTS.md) for verification commands and project conventions.
+The root package is `tafrigh-cli`, with its source in `src/`. The libraries in the table above live under `crates/`. All ten packages are workspace members and are selected by default when running Cargo from the root. Cohere builds require CMake and a C++ compiler. Run `sh scripts/check-docs.sh` to test the core examples with isolated feature sets and build workspace API documentation with warnings treated as errors. See [AGENTS.md](../AGENTS.md) for verification commands and project conventions.
+
+The [Cohere model tests](../crates/tafrigh-cohere/tests/real_model.rs) take local GGUF paths from `TAFRIGH_TEST_COHERE_MODEL` (V1), `TAFRIGH_TEST_COHERE_V2_MODEL`, `TAFRIGH_TEST_TASHKEEL_MODEL` and `TAFRIGH_TEST_TASHKEEL_NANO_MODEL`. For [Audar](../crates/tafrigh-audar/tests/real_model.rs), set both `TAFRIGH_TEST_AUDAR_MODEL` and `TAFRIGH_TEST_AUDAR_MMPROJ`. These tests skip unconfigured models. To limit peak memory when testing several models, run `cargo test --workspace --locked --test real_model -- --test-threads=1`.
 
 After changing the CLI, regenerate `docs/cli.md` and `docs/tafrigh.1` from the repository root:
 

@@ -12,7 +12,7 @@ import re
 import subprocess
 import tempfile
 
-from fetch import verified_crate
+from fetch import verified_bindings
 from managed import apply_patch, replace_pin, update_files
 
 
@@ -132,15 +132,11 @@ def copied_bindings(safe, raw):
 
 def generate(crate, version, work):
     metadata = json.loads((crate / "native/upstream.json").read_text(encoding="utf-8"))
-    safe, safe_manifest, _, safe_entry = verified_crate("transcribe-cpp", version, work, REPOSITORY)
-    raw, _, raw_archive, raw_entry = verified_crate("transcribe-cpp-sys", version, work, REPOSITORY)
-    safe_commit, safe_hash = safe_entry["commit"], safe_entry["sha256"]
+    safe_crate, raw_crate = verified_bindings("transcribe-cpp", "transcribe-cpp-sys", version, work, REPOSITORY)
+    safe, safe_manifest, _, safe_entry = safe_crate
+    raw, _, raw_archive, raw_entry = raw_crate
+    safe_hash = safe_entry["sha256"]
     raw_commit, raw_hash, raw_url = raw_entry["commit"], raw_entry["sha256"], raw_entry["url"]
-    if safe_commit != raw_commit:
-        raise ValueError("safe and sys releases came from different upstream commits")
-    requirement = safe_manifest["dependencies"]["transcribe-cpp-sys"]["version"]
-    if requirement not in (version, "=" + version, "^" + version):
-        raise ValueError("the safe release does not declare the matching sys version; inspect before upgrading")
     if safe_manifest["dependencies"]["transcribe-cpp-types"]["version"] != "=" + version:
         raise ValueError("the safe release does not pin the matching types version; inspect before upgrading")
     if version == metadata["version"]:

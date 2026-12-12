@@ -209,7 +209,7 @@ impl CacheEntry {
         directory.join(format!("{}.tafrigh.json", self.file.filename))
     }
 
-    async fn cached(&self, directory: &Path) -> Result<bool, ModelDownloadError> {
+    async fn cached(&self, directory: &Path, verify: bool) -> Result<bool, ModelDownloadError> {
         let path = directory.join(self.file.filename);
         match tokio::fs::metadata(&path).await {
             Ok(meta) if meta.is_file() && meta.len() == self.file.size => {}
@@ -224,7 +224,7 @@ impl CacheEntry {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        if std::env::var_os("TAFRIGH_VERIFY_MODELS").as_deref() != Some("1".as_ref()) {
+        if !verify {
             return Ok(true);
         }
         let digest = tokio::task::spawn_blocking(move || file_sha256(&path))
@@ -235,13 +235,21 @@ impl CacheEntry {
 
     /// Returns the existing entry or exclusive publication rights on a cache miss.
     pub async fn acquire(&self, directory: &Path) -> Result<CacheAccess, ModelDownloadError> {
+        self.acquire_with(directory, verify_models()).await
+    }
+
+    async fn acquire_with(
+        &self,
+        directory: &Path,
+        verify: bool,
+    ) -> Result<CacheAccess, ModelDownloadError> {
         let destination = directory.join(self.file.filename);
-        if self.cached(directory).await? {
+        if self.cached(directory, verify).await? {
             return Ok(CacheAccess::Hit(destination));
         }
         tokio::fs::create_dir_all(directory).await?;
         let guard = lock(&directory.join(format!("{}.lock", self.file.filename))).await?;
-        if self.cached(directory).await? {
+        if self.cached(directory, verify).await? {
             return Ok(CacheAccess::Hit(destination));
         }
         Ok(CacheAccess::Miss(CacheWriter {
@@ -284,6 +292,10 @@ impl CacheWriter {
     }
 }
 
+fn verify_models() -> bool {
+    std::env::var_os("TAFRIGH_VERIFY_MODELS").as_deref() == Some("1".as_ref())
+}
+
 /// Downloads a pinned file, checking its length and SHA-256 before publishing it.
 ///
 /// Matching cache hits are rehashed when `TAFRIGH_VERIFY_MODELS=1`. Concurrent callers
@@ -295,12 +307,22 @@ pub async fn download(
     base_url: &str,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
 ) -> Result<PathBuf, ModelDownloadError> {
+    download_with(directory, metadata, base_url, progress, verify_models()).await
+}
+
+async fn download_with(
+    directory: &Path,
+    metadata: ModelMetadata,
+    base_url: &str,
+    progress: &(dyn Fn(DownloadProgress) + Send + Sync),
+    verify: bool,
+) -> Result<PathBuf, ModelDownloadError> {
     let entry = CacheEntry {
         file: metadata,
         source: base_url.to_owned(),
         conversion: None,
     };
-    let writer = match entry.acquire(directory).await? {
+    let writer = match entry.acquire_with(directory, verify).await? {
         CacheAccess::Hit(path) => return Ok(path),
         CacheAccess::Miss(writer) => writer,
     };
@@ -510,22 +532,6 @@ mod tests {
 
     #[tokio::test]
     async fn verify_cache_repairs_same_size_corruption() {
-        // Scope the opt-in to a child. Changing the environment of a running
-        // multi-threaded test process would be unsafe.
-        if std::env::var_os("TAFRIGH_VERIFY_MODELS").is_none() {
-            assert!(
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "models::tests::verify_cache_repairs_same_size_corruption"
-                    ])
-                    .env("TAFRIGH_VERIFY_MODELS", "1")
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-            return;
-        }
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc"))
@@ -535,7 +541,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(TEST_MODEL.filename), b"abd").unwrap();
         for _ in 0..2 {
-            let path = download(dir.path(), TEST_MODEL, &server.uri(), &|_| {})
+            let path = download_with(dir.path(), TEST_MODEL, &server.uri(), &|_| {}, true)
                 .await
                 .unwrap();
             assert_eq!(std::fs::read(path).unwrap(), b"abc");
@@ -600,9 +606,13 @@ mod tests {
         let expected = directory.path().join("tiny.gguf");
         std::fs::write(&expected, b"xyz").unwrap();
         assert_eq!(
-            download(directory.path(), TEST_MODEL, &server.uri(), &|_| panic!(
-                "cached file should not report a download"
-            ))
+            download_with(
+                directory.path(),
+                TEST_MODEL,
+                &server.uri(),
+                &|_| panic!("cached file should not report a download"),
+                false
+            )
             .await
             .unwrap(),
             expected

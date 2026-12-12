@@ -25,26 +25,24 @@ const VAD: ModelMetadata = ModelMetadata {
     size: 1_936_861,
 };
 
-/// The two model files, uncompressed.
-pub(crate) struct ModelBytes {
-    pub asr: Vec<u8>,
-    pub vad: Vec<u8>,
-}
-
-/// Downloads both files as [`tafrigh::models::download`] does and returns them uncompressed.
-pub(crate) async fn fetch(
+/// Downloads both files as [`tafrigh::models::download`] does and loads the uncompressed models.
+pub(crate) async fn load(
     model_dir: Option<&Path>,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
-) -> Result<ModelBytes, TinyAsrError> {
+) -> Result<tinyasr::Models, TinyAsrError> {
     let directory = model_folder(model_dir, MODEL_FOLDER)?;
     let base_url =
         format!("https://raw.githubusercontent.com/dkaraush/tinyasr/{MODEL_REVISION}/models");
     let asr = download(&directory, ASR, &base_url, progress).await?;
     let vad = download(&directory, VAD, &base_url, progress).await?;
-    let (asr, vad) =
-        tokio::task::spawn_blocking(move || Ok::<_, TinyAsrError>((gunzip(&asr)?, gunzip(&vad)?)))
-            .await??;
-    Ok(ModelBytes { asr, vad })
+    tokio::task::spawn_blocking(move || {
+        tinyasr::Models::load(tinyasr::Files {
+            asr: &gunzip(&asr)?,
+            vad: &gunzip(&vad)?,
+        })
+        .map_err(TinyAsrError::Load)
+    })
+    .await?
 }
 
 fn gunzip(path: &Path) -> Result<Vec<u8>, TinyAsrError> {

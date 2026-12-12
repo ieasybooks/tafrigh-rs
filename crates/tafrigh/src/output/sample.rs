@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use rand::seq::SliceRandom;
-
 use super::format::srt_timestamp;
 use crate::{Result, Segment};
 
@@ -53,45 +51,37 @@ impl SampleReservoir {
         }
     }
 
-    /// Rows currently retained by the reservoir.
-    pub fn rows(&self) -> &[SampleRow] {
-        &self.rows
+    /// Write the selected rows in transcript order.
+    pub fn write(mut self, path: &Path) -> Result<()> {
+        self.rows.sort_by(|a, b| {
+            a.item
+                .cmp(&b.item)
+                .then(a.segment.start.total_cmp(&b.segment.start))
+        });
+
+        crate::files::write_atomic(path, |out| {
+            let mut writer = csv::Writer::from_writer(out);
+            writer.write_record(["item", "start", "end", "text", "link", "file"])?;
+            for row in self.rows {
+                writer.write_record([
+                    row.item.as_str(),
+                    &srt_timestamp(row.segment.start),
+                    &srt_timestamp(row.segment.end),
+                    row.segment.text.trim(),
+                    &row.link
+                        .as_deref()
+                        .map(|link| timestamped_link(link, row.segment.start))
+                        .unwrap_or_default(),
+                    &row.file
+                        .as_deref()
+                        .map(|file| file.display().to_string())
+                        .unwrap_or_default(),
+                ])?;
+            }
+            writer.flush()?;
+            Ok(())
+        })
     }
-}
-
-/// Writes `count` randomly chosen rows to a CSV file for spot-checking transcripts.
-pub(crate) fn write_sample(path: &Path, rows: &[SampleRow], count: usize) -> Result<()> {
-    let mut picked: Vec<&SampleRow> = rows.iter().collect();
-    picked.shuffle(&mut rand::rng());
-    picked.truncate(count);
-    picked.sort_by(|a, b| {
-        a.item
-            .cmp(&b.item)
-            .then(a.segment.start.total_cmp(&b.segment.start))
-    });
-
-    crate::files::write_atomic(path, |out| {
-        let mut writer = csv::Writer::from_writer(out);
-        writer.write_record(["item", "start", "end", "text", "link", "file"])?;
-        for row in picked {
-            writer.write_record([
-                row.item.as_str(),
-                &srt_timestamp(row.segment.start),
-                &srt_timestamp(row.segment.end),
-                row.segment.text.trim(),
-                &row.link
-                    .as_deref()
-                    .map(|link| timestamped_link(link, row.segment.start))
-                    .unwrap_or_default(),
-                &row.file
-                    .as_deref()
-                    .map(|file| file.display().to_string())
-                    .unwrap_or_default(),
-            ])?;
-        }
-        writer.flush()?;
-        Ok(())
-    })
 }
 
 /// Adds a `t=<seconds>` parameter to web links.
@@ -142,16 +132,16 @@ mod tests {
         reservoir.push(timed);
         reservoir.push(row(1));
         reservoir.push(row(2));
-        assert_eq!(reservoir.rows().len(), 3);
+        assert_eq!(reservoir.rows.len(), 3);
         assert!(
             reservoir
-                .rows()
+                .rows
                 .iter()
                 .filter_map(|sample| sample.segment.words.first())
                 .any(|word| word.text == "word")
         );
         reservoir.push(row(3));
-        assert_eq!(reservoir.rows().len(), 3);
+        assert_eq!(reservoir.rows.len(), 3);
     }
 
     #[test]
@@ -159,7 +149,7 @@ mod tests {
         let mut reservoir = SampleReservoir::new(4);
         reservoir.push(row(0));
         reservoir.push(row(1));
-        let rows = reservoir.rows();
+        let rows = reservoir.rows;
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows.iter()
@@ -177,7 +167,7 @@ mod tests {
             for index in 0..picked.len() {
                 reservoir.push(row(index));
             }
-            let index = reservoir.rows()[0].segment.start as usize;
+            let index = reservoir.rows[0].segment.start as usize;
             picked[index] = true;
         }
         assert!(picked.into_iter().all(|was_picked| was_picked));

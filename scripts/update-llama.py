@@ -9,7 +9,7 @@ import re
 import subprocess
 import tempfile
 
-from fetch import download, verified_crate
+from fetch import download, verified_bindings
 from managed import apply_patch, update_files
 
 REPOSITORY = "https://github.com/utilityai/llama-cpp-rs"
@@ -19,17 +19,11 @@ def generate(crate, version, work, previous):
     metadata = dict(previous, version=version, archives=[])
     files = {}
     roots = {}
-    manifests = {}
-    for name in ("llama-cpp-sys-2", "llama-cpp-2"):
-        root, manifest, data, entry = verified_crate(name, version, work, REPOSITORY)
-        roots[name], manifests[name] = root, manifest
+    safe, sys = verified_bindings("llama-cpp-2", "llama-cpp-sys-2", version, work, REPOSITORY)
+    for root, _, data, entry in (sys, safe):
+        roots[entry["name"]] = root
         files["native/" + entry["archive"]] = data
         metadata["archives"].append(entry)
-    if len({entry["commit"] for entry in metadata["archives"]}) != 1:
-        raise ValueError("safe and raw archives came from different commits")
-    requirement = manifests["llama-cpp-2"]["dependencies"]["llama-cpp-sys-2"]["version"]
-    if requirement not in (version, "=" + version, "^" + version):
-        raise ValueError("safe bindings require a different sys version")
     if version == previous["version"] and previous["archives"] and previous["archives"] != metadata["archives"]:
         raise ValueError("the checked-in pin disagrees with crates.io")
     for entry in metadata["patches"]:

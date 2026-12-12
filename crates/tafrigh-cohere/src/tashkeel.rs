@@ -215,12 +215,19 @@ mod tests {
 
     #[tokio::test]
     async fn cached_gguf_needs_no_download_or_safetensors() {
+        // A tiny verified artifact keeps the test independent of the caller's
+        // verification policy without allocating actual model weights.
+        const SMALL: Layout = Layout {
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ..NANO
+        };
         let directory = tempfile::tempdir().unwrap();
         let folder = directory.path().join("cohere-speech-tashkeel-3-nano");
         std::fs::create_dir(&folder).unwrap();
-        let cached = folder.join(NANO.filename);
-        File::create(&cached).unwrap().set_len(NANO.size).unwrap();
-        let path = resolve(&NANO, &folder, "offline", &|_| {
+        let cached = folder.join(SMALL.filename);
+        std::fs::write(&cached, b"abc").unwrap();
+        let path = resolve(&SMALL, &folder, "offline", &|_| {
             panic!("unexpected download")
         })
         .await

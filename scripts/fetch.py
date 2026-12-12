@@ -61,3 +61,17 @@ def verified_crate(name, version, work, repository):
     entry = dict(name=name, archive=archive, url=url, sha256=checksum,
                  commit=vcs["sha1"], license=package["license"])
     return root, manifest, data, entry
+
+
+def verified_bindings(safe_name, sys_name, version, work, repository):
+    """Fetch the two crates that must come from a single compatible release."""
+    safe = verified_crate(safe_name, version, work, repository)
+    raw = verified_crate(sys_name, version, work, repository)
+    _, manifest, _, safe_entry = safe
+    _, _, _, raw_entry = raw
+    if safe_entry["commit"] != raw_entry["commit"]:
+        raise ValueError(f"{safe_name} and {sys_name} came from different upstream commits")
+    requirement = manifest["dependencies"][sys_name]["version"]
+    if requirement not in (version, "=" + version, "^" + version):
+        raise ValueError(f"{safe_name} requires a different {sys_name} version")
+    return safe, raw

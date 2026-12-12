@@ -632,6 +632,23 @@ mod tests {
     }
 
     #[test]
+    fn every_builtin_format_is_accepted_and_offered_for_completion() {
+        let choices = usage_rs::test::candidates(Cli::spec(), "tafrigh transcribe --format ");
+        for format in BuiltinFormat::SEGMENT_LEVEL
+            .into_iter()
+            .chain(BuiltinFormat::WORD_LEVEL)
+        {
+            let name = format.name();
+            let args = parse(&["recording.mp3", "--transcriber", "wit", "--format", name]);
+            assert_eq!(args.output.formats, [FormatChoice::One(format)]);
+            assert!(
+                choices.iter().any(|choice| choice == name),
+                "missing {name}"
+            );
+        }
+    }
+
+    #[test]
     fn completions_offer_choices_and_appropriate_path_kinds() {
         use usage_rs::test::{self as harness, Files};
 
