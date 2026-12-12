@@ -78,7 +78,10 @@ pub struct Audio {
 pub enum Recognizer {
     Wit(WitConfig),
     #[cfg(feature = "cohere")]
-    Cohere(CohereConfig),
+    Cohere {
+        config: CohereConfig,
+        word_timings: bool,
+    },
     #[cfg(feature = "audar")]
     Audar(tafrigh_audar::AudarConfig),
     #[cfg(feature = "tinyasr")]
@@ -143,7 +146,7 @@ use Transcriber::{Audar, Cohere, Tinyasr, Wit, Youtube};
 const AUDIO: &[Transcriber] = &[Wit, Cohere, Audar, Tinyasr];
 
 /// Transcribers whose results carry word timings.
-const WORD_TIMINGS: &[Transcriber] = &[Wit, Tinyasr, Youtube];
+const WORD_TIMINGS: &[Transcriber] = &[Wit, Cohere, Tinyasr, Youtube];
 
 /// Options only some transcribers use, with the transcribers that use them. Typing one for any
 /// other transcriber is an error.
@@ -219,7 +222,7 @@ impl Run {
         let backend = match args.transcriber {
             Wit => audio(wit(args, typed)?),
             #[cfg(feature = "cohere")]
-            Cohere => audio(cohere(args, typed)?),
+            Cohere => audio(cohere(args, typed, output.needs_words())?),
             #[cfg(not(feature = "cohere"))]
             Cohere => return Err(not_built(Cohere, "Cohere", " or use a release archive")),
             #[cfg(feature = "audar")]
@@ -424,7 +427,7 @@ fn wit(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
 
 /// The Cohere backend.
 #[cfg(feature = "cohere")]
-fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
+fn cohere(args: &Args, typed: &Typed, word_timings: bool) -> Result<AudioRun, ValidationError> {
     let models = &args.models;
     let model = match model_choice(models, &ModelVariant::ALL.map(ModelVariant::name))? {
         ModelChoice::Variant(variant) => ModelSource::Variant(variant),
@@ -433,6 +436,10 @@ fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
     // A local file's model is only known once loaded; it gets V1's chunking.
     let chunking = match &model {
         ModelSource::Variant(variant) if variant.is_v2() => COHERE_V2_CHUNKING,
+        ModelSource::Variant(_) if word_timings => {
+            return Err(ValidationError::field("--model")
+                .reason("word timings require Cohere Transcribe 2.0 or 2.0 Nano (e.g. v2-q8_0 or v2-nano-q4_k_m)"));
+        }
         _ => COHERE_CHUNKING,
     };
     let audio = Audio::new(args, typed, chunking)?;
@@ -464,7 +471,10 @@ fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
     cohere.threads = threads;
     Ok(AudioRun {
         audio,
-        recognizer: Recognizer::Cohere(cohere),
+        recognizer: Recognizer::Cohere {
+            config: cohere,
+            word_timings,
+        },
     })
 }
 
@@ -957,6 +967,28 @@ mod tests {
 
     #[cfg(feature = "cohere")]
     #[test]
+    fn cohere_aligns_only_for_requested_word_formats() {
+        for model in ["v2-q8_0", "v2-nano-q4_k_m"] {
+            let base = ["x.mp3", "--transcriber", "cohere", "--model", model];
+            for (flags, expected) in [
+                (vec![], false),
+                (vec!["-f", "all"], false),
+                (vec!["-f", "srt", "--words", "--no-words"], false),
+                (vec!["-f", "srt", "--words"], true),
+                (vec!["-f", "words-json"], true),
+                (vec!["-f", "txt,words-csv", "--no-words"], true),
+            ] {
+                let run = audio_run(&[&base[..], &flags].concat());
+                let super::Recognizer::Cohere { word_timings, .. } = run.recognizer else {
+                    panic!("expected Cohere");
+                };
+                assert_eq!(word_timings, expected, "{model} {flags:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "cohere")]
+    #[test]
     fn cohere_batch_and_thread_options_reach_the_recognizer() {
         let run = audio_run(&[
             "x.mp3",
@@ -967,7 +999,7 @@ mod tests {
             "--threads",
             "1",
         ]);
-        let super::Recognizer::Cohere(config) = run.recognizer else {
+        let super::Recognizer::Cohere { config, .. } = run.recognizer else {
             panic!("expected Cohere");
         };
         assert_eq!(config.batch_size, 24);
@@ -979,7 +1011,7 @@ mod tests {
     fn omitted_cohere_knobs_preserve_library_defaults_and_zero_is_automatic() {
         for flags in [vec![], vec!["--threads", "0"]] {
             let run = audio_run(&[vec!["x.mp3", "--transcriber", "cohere"], flags].concat());
-            let super::Recognizer::Cohere(config) = run.recognizer else {
+            let super::Recognizer::Cohere { config, .. } = run.recognizer else {
                 panic!("expected Cohere");
             };
             let defaults = tafrigh_cohere::CohereConfig::default();

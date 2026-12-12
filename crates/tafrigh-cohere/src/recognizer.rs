@@ -4,13 +4,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tafrigh::audio::{AudioChunk, SAMPLE_RATE};
-use tafrigh::{BoxError, ChunkRecognizer, Recognition};
+use tafrigh::{BoxError, ChunkRecognizer, Recognition, Utterance, Word};
 use tokio::sync::{mpsc, oneshot};
 use transcribe_cpp::{
-    Backend, DeviceType, Model, ModelOptions, RunOptions, Session, SessionOptions,
+    Backend, DeviceType, Model, ModelOptions, RunOptions, Session, SessionOptions, TimestampKind,
+    Transcript,
 };
 
-use crate::{CohereConfig, CohereError, DownloadProgress, MAX_THREADS};
+use crate::{CohereConfig, CohereError, DownloadProgress, MAX_THREADS, ModelSource};
 
 /// One sample at 16 kHz, in nanoseconds.
 const SAMPLE_NANOS: u64 = 1_000_000_000 / SAMPLE_RATE as u64;
@@ -33,6 +34,7 @@ pub struct CohereRecognizer {
     max_samples: usize,
     batch_size: usize,
     threads: usize,
+    word_timings: bool,
     requests: mpsc::Sender<Request>,
 }
 
@@ -59,6 +61,28 @@ impl CohereRecognizer {
         config: CohereConfig,
         progress: impl Fn(DownloadProgress) + Send + Sync,
     ) -> Result<Self, CohereError> {
+        Self::load_inner(config, progress, TimestampKind::None).await
+    }
+
+    /// Like [`Self::load_with_progress`], with native word alignment for V2 and V2 Nano.
+    /// Pass `|_| {}` to ignore download progress. V1 does not support word timings.
+    pub async fn load_with_word_timings(
+        config: CohereConfig,
+        progress: impl Fn(DownloadProgress) + Send + Sync,
+    ) -> Result<Self, CohereError> {
+        if matches!(&config.model, ModelSource::Variant(variant) if !variant.is_v2()) {
+            return Err(CohereError::Config(
+                "word timings require Cohere Transcribe 2.0 or 2.0 Nano".into(),
+            ));
+        }
+        Self::load_inner(config, progress, TimestampKind::Word).await
+    }
+
+    async fn load_inner(
+        config: CohereConfig,
+        progress: impl Fn(DownloadProgress) + Send + Sync,
+        timestamps: TimestampKind,
+    ) -> Result<Self, CohereError> {
         config.validate()?;
         let path = config
             .model
@@ -68,6 +92,17 @@ impl CohereRecognizer {
         let (session, threads) =
             tokio::task::spawn_blocking(move || load_session(&settings, &path)).await??;
         let model = session.model();
+        let word_timings = timestamps == TimestampKind::Word;
+        if word_timings
+            && !matches!(
+                model.capabilities()?.max_timestamp_kind,
+                TimestampKind::Word | TimestampKind::Token
+            )
+        {
+            return Err(CohereError::Config(
+                "this Cohere model does not support word timings".into(),
+            ));
+        }
         let backend = model.backend();
         let device_name = model.device()?.description;
         let limits = session.limits()?;
@@ -97,7 +132,7 @@ impl CohereRecognizer {
         let (requests, receiver) = mpsc::channel(batch_size);
         let options = RunOptions {
             language: Some(config.language.code().into()),
-            timestamps: transcribe_cpp::TimestampKind::None,
+            timestamps,
             // Cohere hard-codes the <|pnc|> prompt; it has no PNC toggle.
             ..RunOptions::default()
         };
@@ -115,6 +150,7 @@ impl CohereRecognizer {
             max_samples: samples_in(max_audio_duration),
             batch_size,
             threads,
+            word_timings,
             requests,
         })
     }
@@ -282,11 +318,17 @@ impl ChunkRecognizer for CohereRecognizer {
                 result.try_recv().map_err(|_| CohereError::WorkerStopped)?
             }
         };
-        Ok(answer?)
+        let mut recognition = answer?;
+        if self.word_timings {
+            for utterance in &mut recognition.utterances {
+                fit_edge_words(&mut utterance.words, chunk);
+            }
+        }
+        Ok(recognition)
     }
 
     fn word_timings(&self) -> bool {
-        false
+        self.word_timings
     }
 
     fn max_audio_duration(&self) -> Option<Duration> {
@@ -306,6 +348,33 @@ fn samples_in(duration: Duration) -> usize {
     usize::try_from(duration.as_nanos() / u128::from(SAMPLE_NANOS)).unwrap_or(usize::MAX)
 }
 
+/// The aligner can place a word entirely in the padding. Clamping both ends to the
+/// speech boundary would make that subtitle disappear. Reserve one alignment frame
+/// (10 ms) per word at a crowded edge, keeping the other boundaries in place.
+fn fit_edge_words(words: &mut [Word], chunk: &AudioChunk) {
+    let start = chunk.lead_in;
+    let duration = chunk.end - chunk.start;
+    let end = start + duration;
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        return;
+    };
+    // The subtitle writers round to milliseconds.
+    if duration <= 0.0 || (first.end - start >= 0.001 && end - last.start >= 0.001) {
+        return;
+    }
+    let count = words.len();
+    let frame = 0.010_f64.min(duration / count as f64);
+    let mut earliest = start;
+    for (i, word) in words.iter_mut().enumerate() {
+        let remaining = count - i;
+        let latest_start = end - remaining as f64 * frame;
+        let latest_end = end - (remaining - 1) as f64 * frame;
+        word.start = word.start.max(earliest).min(latest_start);
+        word.end = word.end.max(word.start + frame).min(latest_end);
+        earliest = word.end;
+    }
+}
+
 fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
     #[cfg(test)]
     tests::converting_pcm();
@@ -316,11 +385,11 @@ fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
 /// tokens, the chunk keeps the text produced until then (transcribe.cpp drops the repeats),
 /// with a warning, rather than failing; other errors fail the chunk.
 fn outcome(
-    result: Result<transcribe_cpp::Transcript, transcribe_cpp::Error>,
+    result: Result<Transcript, transcribe_cpp::Error>,
     (index, start, end): (usize, f64, f64),
 ) -> Result<Recognition, CohereError> {
     let (partial, problem) = match result {
-        Ok(transcript) => return Ok(recognition(&transcript.text)),
+        Ok(transcript) => return Ok(recognition(transcript)),
         Err(transcribe_cpp::Error::OutputRepetition {
             partial: Some(partial),
             ..
@@ -338,14 +407,31 @@ fn outcome(
         Err(error) => return Err(CohereError::Inference(Arc::new(error))),
     };
     tracing::warn!("chunk #{index} ({start:.2}s–{end:.2}s): {problem}");
-    Ok(recognition(&partial.text))
+    Ok(recognition(*partial))
 }
 
-fn recognition(text: &str) -> Recognition {
-    if text.trim().is_empty() {
-        Recognition::default()
-    } else {
-        Recognition::text(text.trim())
+fn recognition(transcript: Transcript) -> Recognition {
+    let text = transcript.text.trim();
+    if text.is_empty() {
+        return Recognition::default();
+    }
+    // Keep times relative to the padded audio. The chunked transcriber maps them to the file.
+    let words = transcript
+        .words
+        .into_iter()
+        .filter(|word| word.t0_ms >= 0 && word.t1_ms >= word.t0_ms && !word.text.trim().is_empty())
+        .map(|word| Word {
+            start: word.t0_ms as f64 / 1000.0,
+            end: word.t1_ms as f64 / 1000.0,
+            text: word.text,
+            confidence: None,
+        })
+        .collect();
+    Recognition {
+        utterances: vec![Utterance {
+            text: text.into(),
+            words,
+        }],
     }
 }
 
@@ -456,6 +542,7 @@ mod tests {
             max_samples: samples_in(MAX_AUDIO_DURATION),
             batch_size: 1,
             threads: 1,
+            word_timings: false,
             requests,
         };
         (recognizer, receiver)
@@ -826,13 +913,112 @@ mod tests {
         worker.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn v1_word_timings_fail_before_download() {
+        let error = CohereRecognizer::load_with_word_timings(CohereConfig::default(), |_| {
+            panic!("should not download V1");
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, CohereError::Config(message) if message.contains("word timings")));
+    }
+
     #[test]
-    fn empty_text_has_no_utterance_and_nonempty_text_has_no_words() {
-        assert_eq!(recognition(" \n ").utterances, []);
-        let result = recognition(" مرحبا بالعالم. ");
+    fn empty_text_has_no_utterance_and_unaligned_text_has_no_words() {
+        let plain = |text: &str| Transcript {
+            text: text.into(),
+            ..Default::default()
+        };
+        assert_eq!(recognition(plain(" \n ")).utterances, []);
+        let result = recognition(plain(" مرحبا بالعالم. "));
         assert_eq!(result.utterances.len(), 1);
         assert_eq!(result.utterances[0].text, "مرحبا بالعالم.");
         assert_eq!(result.utterances[0].words, []);
+    }
+
+    #[test]
+    fn padded_edge_words_keep_a_nonempty_cue_after_removing_padding() {
+        let chunk = AudioChunk {
+            index: 3,
+            start: 20.0,
+            end: 22.0,
+            lead_in: 0.5,
+            samples: vec![],
+        };
+        let word = |start, end| Word {
+            start,
+            end,
+            text: "كلمة".into(),
+            confidence: None,
+        };
+        let mut words = [
+            word(0.32, 0.47),
+            word(0.48, 0.77),
+            word(1.1, 1.3),
+            word(2.2, 2.6),
+            word(2.6, 2.8),
+        ];
+        fit_edge_words(&mut words, &chunk);
+        assert_eq!(words[0].start, 0.5);
+        assert_eq!(words[1].end, 0.77);
+        assert_eq!(words[2], word(1.1, 1.3));
+        assert_eq!(words[3].start, 2.2);
+        assert_eq!(words[4].end, 2.5);
+        assert!(words.iter().all(|w| w.start < w.end));
+        assert!(words.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    }
+
+    #[test]
+    fn complete_and_partial_results_keep_chunk_relative_word_timings() {
+        let word = |text: &str, t0_ms, t1_ms| transcribe_cpp::Word {
+            text: text.into(),
+            t0_ms,
+            t1_ms,
+            ..Default::default()
+        };
+        let transcript = Transcript {
+            text: " قال الشيخ. ".into(),
+            words: vec![
+                word("", 0, 50),
+                word("قال", 125, 500),
+                word("الشيخ.", 540, 930),
+                word("invalid", -1, -1),
+                word("invalid", 970, 940),
+            ],
+            ..Default::default()
+        };
+        let repeated = transcribe_cpp::Error::OutputRepetition {
+            message: "loop".into(),
+            partial: Some(Box::new(transcript.clone())),
+        };
+        let truncated = transcribe_cpp::Error::OutputTruncated {
+            message: "budget".into(),
+            partial: Some(Box::new(transcript.clone())),
+        };
+        for result in [Ok(transcript), Err(repeated), Err(truncated)] {
+            let recognition = outcome(result, (7, 20.0, 21.0)).unwrap();
+            let [utterance] = recognition.utterances.as_slice() else {
+                panic!("expected one utterance");
+            };
+            assert_eq!(utterance.text, "قال الشيخ.");
+            assert_eq!(
+                utterance.words,
+                [
+                    Word {
+                        text: "قال".into(),
+                        start: 0.125,
+                        end: 0.5,
+                        confidence: None
+                    },
+                    Word {
+                        text: "الشيخ.".into(),
+                        start: 0.54,
+                        end: 0.93,
+                        confidence: None
+                    },
+                ]
+            );
+        }
     }
 
     #[test]
