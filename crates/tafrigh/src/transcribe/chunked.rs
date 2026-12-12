@@ -614,7 +614,7 @@ impl ChunkMeta {
     /// One segment per utterance, bounded by its words, when every utterance has word
     /// timings; otherwise a single segment spanning the chunk.
     fn recognized(self, recognition: Recognition) -> Recognized {
-        let utterances: Vec<(String, Vec<Word>)> = recognition
+        let mut utterances: Vec<(String, Vec<Word>)> = recognition
             .utterances
             .into_iter()
             .filter_map(|utterance| {
@@ -622,6 +622,28 @@ impl ChunkMeta {
                 (!text.is_empty()).then(|| (text.to_owned(), self.map_words(utterance.words)))
             })
             .collect();
+        let count = utterances.iter().map(|(_, w)| w.len()).sum::<usize>();
+        if utterances
+            .iter()
+            .flat_map(|(_, w)| w)
+            .any(|w| (w.start * 1000.).round() >= (w.end * 1000.).round())
+        {
+            // Reserve space for words clipped to the same edge, including those in
+            // different utterances. Never extend the recording to fit a subtitle.
+            let frame = 0.010_f64.min((self.end - self.start) / count as f64);
+            let mut earliest = self.start;
+            for (i, w) in utterances.iter_mut().flat_map(|(_, w)| w).enumerate() {
+                w.start = w
+                    .start
+                    .max(earliest)
+                    .min(self.end - (count - i) as f64 * frame);
+                w.end = w
+                    .end
+                    .max(w.start + frame)
+                    .min(self.end - (count - i - 1) as f64 * frame);
+                earliest = w.end;
+            }
+        }
         if utterances.is_empty() {
             return Recognized {
                 segments: Vec::new(),
@@ -1011,6 +1033,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn padded_words_keep_visible_times_across_utterances() {
+        let output = META.recognized(Recognition {
+            utterances: (0..10)
+                .map(|i| {
+                    let t = if i < 5 { 0.1 } else { 11.2 };
+                    Utterance {
+                        text: "a".into(),
+                        words: vec![word(t, t + 0.01, "a")],
+                    }
+                })
+                .collect(),
+        });
+        assert_eq!(output.segments.len(), 10);
+        assert!(output.segments.iter().all(|s| s.start >= META.start
+            && s.end <= META.end
+            && (s.end * 1000.).round() > (s.start * 1000.).round()));
+        assert!(output.segments.windows(2).all(|w| w[0].end <= w[1].start));
     }
 
     const META: ChunkMeta = ChunkMeta {
