@@ -72,6 +72,8 @@ pub struct Audio {
     pub decoder: Decoder,
     pub segmenter: SegmenterConfig,
     pub chunks: ChunkOptions,
+    #[cfg(feature = "cohere")]
+    default_window: bool,
 }
 
 /// The recognizer of an audio backend, with its settings.
@@ -386,10 +388,31 @@ impl Audio {
             resend_gaps: None,
         };
         Ok(Self {
+            #[cfg(feature = "cohere")]
+            default_window: segmentation.max_chunk.is_none(),
             decoder: args.tools.decoder(),
             segmenter,
             chunks,
         })
+    }
+
+    #[cfg(feature = "cohere")]
+    pub fn cohere_window(&mut self, v2: bool) {
+        if !self.default_window {
+            return;
+        }
+        let window = if v2 {
+            COHERE_V2_CHUNKING
+        } else {
+            COHERE_CHUNKING
+        };
+        let duration = Duration::from_secs_f64(window.max_chunk);
+        self.chunks.max_chunk = duration;
+        match &mut self.segmenter {
+            SegmenterConfig::Silero(c) => c.max_speech = duration,
+            SegmenterConfig::FireRed(c) => c.max_speech = duration,
+            SegmenterConfig::FixedWindows(c) => *c = duration,
+        }
     }
 
     /// Fails when a chunk plus padding, in the whole samples sent, exceeds the recognizer's
@@ -433,14 +456,15 @@ fn cohere(args: &Args, typed: &Typed, word_timings: bool) -> Result<AudioRun, Va
         ModelChoice::Variant(variant) => ModelSource::Variant(variant),
         ModelChoice::File(path) => ModelSource::Local(path),
     };
-    // A local file's model is only known once loaded; it gets V1's chunking.
+    // A local file gets its architecture-specific default once loaded.
     let chunking = match &model {
+        ModelSource::Local(_) => COHERE_V2_CHUNKING,
         ModelSource::Variant(variant) if variant.is_v2() => COHERE_V2_CHUNKING,
         ModelSource::Variant(_) if word_timings => {
             return Err(ValidationError::field("--model")
                 .reason("word timings require Cohere Transcribe 2.0 or 2.0 Nano (e.g. v2-q8_0 or v2-nano-q4_k_m)"));
         }
-        _ => COHERE_CHUNKING,
+        ModelSource::Variant(_) => COHERE_CHUNKING,
     };
     let audio = Audio::new(args, typed, chunking)?;
     audio.check_limit(tafrigh_cohere::MAX_AUDIO_DURATION, "Cohere")?;

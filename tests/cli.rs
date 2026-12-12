@@ -1446,3 +1446,36 @@ fn tinyasr_accepts_word_timings_and_its_options_before_tool_checks() {
         assert!(stderr(&output).contains("a required program is unavailable"));
     }
 }
+
+#[cfg(feature = "cohere")]
+#[test]
+fn local_v2_uses_batchable_windows_by_default() {
+    let Some(model) = std::env::var_os("TAFRIGH_TEST_TASHKEEL_NANO_MODEL") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("window.wav");
+    let samples = tafrigh::audio::AudioChunk {
+        index: 0,
+        start: 0.,
+        end: 29.5,
+        lead_in: 0.,
+        samples: vec![0; 472_000],
+    };
+    std::fs::write(&input, samples.wav_bytes()).unwrap();
+    for (flags, count) in [(vec![], 2), (vec!["--max-chunk", "30"], 1)] {
+        let output = command()
+            .arg(&input)
+            .args(["--transcriber", "cohere", "--device", "cpu", "--model"])
+            .arg(&model)
+            .args(["--vad", "none", "-v", "-f", "txt"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && stderr(&output).contains(&format!(": {count} chunk(s)")),
+            "{}",
+            stderr(&output)
+        );
+    }
+}

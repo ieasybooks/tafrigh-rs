@@ -28,6 +28,7 @@ static BACKENDS: OnceLock<Result<(), String>> = OnceLock::new();
 #[derive(Debug, Clone)]
 pub struct CohereRecognizer {
     backend: String,
+    is_v2: bool,
     device_name: String,
     max_audio_duration: Duration,
     /// `max_audio_duration` in samples, so chunks are checked exactly.
@@ -103,6 +104,7 @@ impl CohereRecognizer {
                 "this Cohere model does not support word timings".into(),
             ));
         }
+        let is_v2 = model.arch() == "cohere_v2";
         let backend = model.backend();
         let device_name = model.device()?.description;
         let limits = session.limits()?;
@@ -145,6 +147,7 @@ impl CohereRecognizer {
         ));
         Ok(Self {
             backend,
+            is_v2,
             device_name,
             max_audio_duration,
             max_samples: samples_in(max_audio_duration),
@@ -153,6 +156,11 @@ impl CohereRecognizer {
             word_timings,
             requests,
         })
+    }
+
+    /// Whether the loaded architecture is Cohere Transcribe 2, including Nano.
+    pub fn is_v2(&self) -> bool {
+        self.is_v2
     }
 
     /// Native name of the actual compute backend, such as `CPU`, `CUDA0` or `Metal`.
@@ -537,6 +545,7 @@ mod tests {
         let (requests, receiver) = mpsc::channel(8);
         let recognizer = CohereRecognizer {
             backend: "fake".into(),
+            is_v2: false,
             device_name: "fake".into(),
             max_audio_duration: MAX_AUDIO_DURATION,
             max_samples: samples_in(MAX_AUDIO_DURATION),

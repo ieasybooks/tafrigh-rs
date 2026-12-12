@@ -83,11 +83,14 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
     let ytdlp = run.inputs.iter().any(Input::is_url).then_some(&run.ytdlp);
     let builder = match run.backend {
         Backend::Audio(audio_run) => {
-            let AudioRun { audio, recognizer } = *audio_run;
+            let AudioRun {
+                mut audio,
+                recognizer,
+            } = *audio_run;
             // Before any model download, so a missing program fails fast.
             setup::check_tools(Some(&audio.decoder), ytdlp).await?;
+            let recognizer = load(recognizer, ui, &mut audio).await?;
             let segmenter = audio.segmenter.build()?;
-            let recognizer = load(recognizer, ui).await?;
             let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
                 .with_decoder(audio.decoder);
             Tafrigh::builder(transcriber)
@@ -123,7 +126,11 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
     not(any(feature = "cohere", feature = "audar", feature = "tinyasr")),
     expect(unused_variables, reason = "only local models show download progress")
 )]
-async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRecognizer>> {
+async fn load(
+    recognizer: Recognizer,
+    ui: &Ui,
+    #[cfg_attr(not(feature = "cohere"), allow(unused_variables))] audio: &mut setup::Audio,
+) -> anyhow::Result<Arc<dyn ChunkRecognizer>> {
     Ok(match recognizer {
         Recognizer::Wit(config) => {
             let tokens = config.tokens.len();
@@ -156,6 +163,7 @@ async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRe
                 }
             })
             .await?;
+            audio.cohere_window(recognizer.is_v2());
             tracing::info!(
                 "Cohere Transcribe {model} on {} ({}), max batch {}, native inference threads {}",
                 recognizer.backend(),
