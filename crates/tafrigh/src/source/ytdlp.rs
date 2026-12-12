@@ -255,10 +255,14 @@ impl YtDlp {
             else {
                 continue;
             };
-            let id = sanitize(id);
-            if !seen.insert(id.clone()) {
+            let extractor = entry
+                .get("extractor_key")
+                .or_else(|| entry.get("extractor"))
+                .and_then(Value::as_str);
+            if !seen.insert((extractor, id, link)) {
                 continue;
             }
+            let id = sanitize(id);
             items.push(MediaItem {
                 id: Arc::from(id.as_str()),
                 title: title.map(Arc::from),
@@ -623,6 +627,19 @@ ERROR: [youtube] b: Video unavailable
             .unwrap()
             .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_playlist_entries_can_share_a_filename() {
+        let entries = br#"{"entries":[{"id":"a:b","url":"first"},{"id":"a_b","url":"second"},{"id":"a:b","url":"first"}]}"#;
+        let items = YtDlp::new(".").items("list", entries).await.unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.link.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("first"), Some("second")]
         );
     }
 
