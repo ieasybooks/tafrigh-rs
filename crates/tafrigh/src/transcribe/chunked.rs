@@ -740,7 +740,18 @@ impl Producer {
             session.push(&floats, &mut spans)?;
             self.send_chunks(&mut spans)?;
             self.send(Produced::Decoded(samples_to_seconds(decoded)))?;
-            self.chunker.discard_before(session.retain_from());
+            let next = session.retain_from();
+            if self
+                .chunker
+                .merger
+                .as_ref()
+                .and_then(Merger::retain_from)
+                .is_some_and(|start| next.saturating_sub(start) >= self.chunker.max_len)
+                && let Some(request) = self.chunker.finish()
+            {
+                self.send(Produced::Chunk(Box::new(request)))?;
+            }
+            self.chunker.discard_before(next);
         }
 
         session.finish(&mut spans)?;

@@ -2,7 +2,7 @@
 //!
 //! [`speech_timestamps`] is a line-by-line port of `get_speech_timestamps` from silero-vad
 //! 6.2.1. [`StreamingTimestamps`] produces identical spans incrementally: a span is emitted as
-//! soon as the next one starts, which is when its end padding becomes known.
+//! soon as later speech can no longer affect its end padding.
 
 use crate::audio::SAMPLE_RATE;
 use crate::segment::SpeechSpan;
@@ -265,7 +265,6 @@ pub(super) struct StreamingTimestamps {
     machine: Machine,
     /// Last raw span, start already padded; its end padding waits for the next span.
     pending: Option<(i64, i64)>,
-    seen_first: bool,
 }
 
 impl StreamingTimestamps {
@@ -274,7 +273,6 @@ impl StreamingTimestamps {
         Self {
             machine: Machine::new(Derived::new(params)),
             pending: None,
-            seen_first: false,
         }
     }
 
@@ -286,6 +284,18 @@ impl StreamingTimestamps {
         }
         for (start, end) in raw {
             self.accept(start, end, out);
+        }
+        // Leave the final, potentially zero-padded frame out of the lower bound.
+        let frontier = (self.machine.frame.saturating_sub(1) * self.machine.d.frame_samples) as i64;
+        let next = self
+            .machine
+            .current_start
+            .map_or(frontier, |s| s.min(frontier));
+        if let Some((start, end)) = self.pending
+            && (next - end) as f64 >= 2.0 * self.machine.d.pad
+        {
+            out.push(to_span(start, (end as f64 + self.machine.d.pad) as i64));
+            self.pending = None;
         }
     }
 
@@ -320,9 +330,8 @@ impl StreamingTimestamps {
     fn accept(&mut self, start: i64, end: i64, out: &mut Vec<SpeechSpan>) {
         let pad = self.machine.d.pad;
         let mut start = start;
-        if !self.seen_first {
+        if self.pending.is_none() {
             start = (start as f64 - pad).max(0.0) as i64;
-            self.seen_first = true;
         }
         if let Some((prev_start, mut prev_end)) = self.pending.take() {
             let silence = start - prev_end;
@@ -365,6 +374,25 @@ mod tests {
                 (value + (next() - 0.5) * 0.3).clamp(0.0, 1.0) as f32
             })
             .collect()
+    }
+
+    #[test]
+    fn silence_releases_last_span_before_eof() {
+        let params = TimestampParams::default();
+        let mut stream = StreamingTimestamps::new(&params);
+        let mut got = Vec::new();
+        let mut p = vec![1.; 50];
+        p.extend([0.; 500]);
+        stream.push(&p, &mut got);
+        assert_eq!(got.len(), 1);
+        assert!(stream.retain_from() > 500 * WINDOW_SAMPLES);
+        stream.push(&[1.; 30], &mut got);
+        p.extend([1.; 30]);
+        stream.finish(p.len() * WINDOW_SAMPLES, &mut got);
+        assert_eq!(
+            got,
+            speech_timestamps(&p, p.len() * WINDOW_SAMPLES, &params)
+        );
     }
 
     #[test]
