@@ -447,6 +447,10 @@ pub struct Models {
     #[usage(long, value_name = "N")]
     pub cohere_batch_size: Option<usize>,
 
+    /// Compare Cohere models using fixed windows, consecutive per-file batches and a logged model SHA-256. Implies --vad none.
+    #[usage(long)]
+    pub cohere_fixed_batches: bool,
+
     /// Native inference threads, at most the available CPU parallelism and 512. Omitted or 0:
     /// Cohere GPU uses available CPUs minus two (at least one), CPU at most eight.
     /// Audar uses all available CPUs for decoding, prefill and audio encoding.

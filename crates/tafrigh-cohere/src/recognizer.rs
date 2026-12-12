@@ -34,16 +34,34 @@ pub struct CohereRecognizer {
     /// `max_audio_duration` in samples, so chunks are checked exactly.
     max_samples: usize,
     batch_size: usize,
+    fixed_batches: bool,
     threads: usize,
     word_timings: bool,
     requests: mpsc::Sender<Request>,
+    publish: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct Request {
+    group: Option<usize>,
     pcm: Vec<f32>,
     /// Where the chunk is, for warnings: its index and source start and end in seconds.
     chunk: (usize, f64, f64),
     reply: oneshot::Sender<Result<Recognition, CohereError>>,
+}
+
+impl Request {
+    fn new(
+        chunk: &AudioChunk,
+        reply: oneshot::Sender<Result<Recognition, CohereError>>,
+        group: Option<usize>,
+    ) -> Self {
+        Self {
+            group,
+            pcm: pcm_f32(chunk),
+            chunk: (chunk.index, chunk.start, chunk.end),
+            reply,
+        }
+    }
 }
 
 impl CohereRecognizer {
@@ -89,6 +107,12 @@ impl CohereRecognizer {
             .model
             .resolve(config.model_dir.as_deref(), &progress)
             .await?;
+        if config.fixed_batches {
+            let file = path.clone();
+            let digest =
+                tokio::task::spawn_blocking(move || tafrigh::models::file_sha256(&file)).await??;
+            tracing::info!("Cohere fixed batches, model SHA-256 {digest}");
+        }
         let settings = config.clone();
         let (session, threads) =
             tokio::task::spawn_blocking(move || load_session(&settings, &path)).await??;
@@ -152,8 +176,10 @@ impl CohereRecognizer {
             max_audio_duration,
             max_samples: samples_in(max_audio_duration),
             batch_size,
+            fixed_batches: config.fixed_batches,
             threads,
             word_timings,
+            publish: Arc::default(),
             requests,
         })
     }
@@ -288,34 +314,12 @@ fn automatic_threads(gpu: bool, available: usize) -> usize {
     }
 }
 
-#[async_trait]
-impl ChunkRecognizer for CohereRecognizer {
-    async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
-        if chunk.samples.len() > self.max_samples {
-            return Err(Box::new(CohereError::Config(format!(
-                "audio including padding exceeds the Cohere limit of {:?}",
-                self.max_audio_duration
-            ))));
-        }
-        // The model rejects such short audio, which can't hold speech anyway. Treating it as
-        // silence keeps a short last chunk, such as the end of fixed windows without padding,
-        // from failing the whole recording.
-        if chunk.samples.len() < MIN_SAMPLES {
-            return Ok(Recognition::default());
-        }
-        // Wait for queue capacity before allocating another float PCM buffer.
-        // Concurrent files can otherwise retain prepared buffers outside the queue.
-        let permit = self
-            .requests
-            .reserve()
-            .await
-            .map_err(|_| CohereError::WorkerStopped)?;
-        let (reply, mut result) = oneshot::channel();
-        permit.send(Request {
-            pcm: pcm_f32(chunk),
-            chunk: (chunk.index, chunk.start, chunk.end),
-            reply,
-        });
+impl CohereRecognizer {
+    async fn answer(
+        &self,
+        chunk: &AudioChunk,
+        mut result: oneshot::Receiver<Result<Recognition, CohereError>>,
+    ) -> Result<Recognition, BoxError> {
         // A reserved permit can enqueue after the worker has dropped its receiver.
         // In that case the queued reply sender stays alive, but nobody can answer it.
         let answer = tokio::select! {
@@ -333,6 +337,93 @@ impl ChunkRecognizer for CohereRecognizer {
             }
         }
         Ok(recognition)
+    }
+}
+
+#[async_trait]
+impl ChunkRecognizer for CohereRecognizer {
+    fn fixed_batch_size(&self) -> Option<usize> {
+        self.fixed_batches.then_some(self.batch_size)
+    }
+
+    async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
+        if chunk.samples.len() > self.max_samples {
+            return Err(Box::new(CohereError::Config(format!(
+                "audio including padding exceeds the Cohere limit of {:?}",
+                self.max_audio_duration
+            ))));
+        }
+        // The model rejects such short audio, which can't hold speech anyway. Treating it as
+        // silence keeps a short last chunk, such as the end of fixed windows without padding,
+        // from failing the whole recording.
+        if chunk.samples.len() < MIN_SAMPLES {
+            return Ok(Recognition::default());
+        }
+        let exclusive = if self.fixed_batches {
+            Some(self.publish.lock().await)
+        } else {
+            None
+        };
+        let permit = self
+            .requests
+            .reserve()
+            .await
+            .map_err(|_| CohereError::WorkerStopped)?;
+        let (reply, result) = oneshot::channel();
+        permit.send(Request::new(chunk, reply, self.fixed_batches.then_some(1)));
+        drop(exclusive);
+        self.answer(chunk, result).await
+    }
+
+    async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
+        if !self.fixed_batches
+            || chunks.len() > self.batch_size
+            || chunks.iter().any(|c| c.samples.len() > self.max_samples)
+        {
+            let mut results = Vec::new();
+            for chunk in chunks {
+                results.push(self.recognize(chunk).await);
+            }
+            return results;
+        }
+        let count = chunks
+            .iter()
+            .filter(|c| c.samples.len() >= MIN_SAMPLES)
+            .count();
+        if count == 0 {
+            return chunks.iter().map(|_| Ok(Recognition::default())).collect();
+        }
+        // One reservation and no suspension while publishing a group. All producers
+        // sharing this session use the same exclusive ordering, including singletons.
+        let exclusive = self.publish.lock().await;
+        let Ok(mut permits) = self.requests.reserve_many(count).await else {
+            return chunks
+                .iter()
+                .map(|_| Err(CohereError::WorkerStopped.into()))
+                .collect();
+        };
+        let mut pending = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if chunk.samples.len() < MIN_SAMPLES {
+                pending.push(None);
+                continue;
+            }
+            let (reply, result) = oneshot::channel();
+            permits
+                .next()
+                .expect("one permit per nonempty request")
+                .send(Request::new(chunk, reply, Some(count)));
+            pending.push(Some(result));
+        }
+        drop(exclusive);
+        let mut results = Vec::with_capacity(chunks.len());
+        for (chunk, response) in chunks.iter().zip(pending) {
+            results.push(match response {
+                Some(rx) => self.answer(chunk, rx).await,
+                None => Ok(Recognition::default()),
+            });
+        }
+        results
     }
 
     fn word_timings(&self) -> bool {
@@ -486,6 +577,17 @@ async fn collect_batch(
     size: usize,
     wait: Duration,
 ) -> Vec<Request> {
+    if let Some(count) = first.group {
+        let mut requests = vec![first];
+        while requests.len() < count {
+            let Some(next) = receiver.recv().await else {
+                return vec![];
+            };
+            requests.push(next);
+        }
+        requests.retain(|r| !r.reply.is_closed());
+        return requests;
+    }
     let mut requests = vec![first];
     let deadline = tokio::time::Instant::now() + wait;
     while requests.len() < size {
@@ -587,8 +689,10 @@ mod tests {
             max_audio_duration: MAX_AUDIO_DURATION,
             max_samples: samples_in(MAX_AUDIO_DURATION),
             batch_size: 1,
+            fixed_batches: false,
             threads: 1,
             word_timings: false,
+            publish: Arc::default(),
             requests,
         };
         (recognizer, receiver)
@@ -734,6 +838,70 @@ mod tests {
         drop(transcriber);
         let lengths = tokio::time::timeout(Duration::from_secs(10), worker).await;
         assert_eq!(lengths.unwrap().unwrap(), [480_000]);
+    }
+
+    #[tokio::test]
+    async fn comparison_batches_end_at_file_boundaries_even_with_zero_wait() {
+        let (mut recognizer, mut rx) = fake_recognizer();
+        recognizer.batch_size = 3;
+        recognizer.fixed_batches = true;
+        let worker = tokio::spawn(async move {
+            let mut groups = Vec::new();
+            while let Some(first) = rx.recv().await {
+                let requests = collect_batch(&mut rx, first, 3, Duration::ZERO).await;
+                groups.push(
+                    requests
+                        .iter()
+                        .map(|r| (r.pcm[0] > 0., r.chunk.0))
+                        .collect::<Vec<_>>(),
+                );
+                for req in requests {
+                    req.reply.send(Ok(Recognition::text("ok"))).unwrap();
+                }
+            }
+            groups
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("p.wav"), dir.path().join("n.wav")];
+        for (path, value) in paths.iter().zip([1, -1]) {
+            std::fs::write(
+                path,
+                chunk(vec![value; 5 * SAMPLE_RATE as usize]).wav_bytes(),
+            )
+            .unwrap();
+        }
+        let window = Duration::from_secs(1);
+        let engine = ChunkedTranscriber::new(
+            FixedWindows::new(window).unwrap(),
+            recognizer,
+            ChunkOptions {
+                max_chunk: window,
+                padding: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                engine.transcribe(&paths[0], &NoProgress),
+                engine.transcribe(&paths[1], &NoProgress)
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((a.unwrap().len(), b.unwrap().len()), (5, 5));
+        drop(engine);
+        let mut groups = worker.await.unwrap();
+        groups.sort();
+        assert_eq!(
+            groups,
+            vec![
+                vec![(false, 0), (false, 1), (false, 2)],
+                vec![(false, 3), (false, 4)],
+                vec![(true, 0), (true, 1), (true, 2)],
+                vec![(true, 3), (true, 4)]
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1131,6 +1299,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(4);
         let (reply, result) = oneshot::channel();
         let first = Request {
+            group: None,
             pcm: vec![0.0],
             chunk: (0, 0.0, 0.0),
             reply,
@@ -1139,6 +1308,7 @@ mod tests {
         drop(cancelled_result);
         sender
             .send(Request {
+                group: None,
                 pcm: vec![1.0],
                 chunk: (1, 0.0, 0.0),
                 reply: cancelled,
@@ -1166,6 +1336,7 @@ mod tests {
             results.push(result);
             sender
                 .send(Request {
+                    group: None,
                     pcm: vec![0.0],
                     chunk: (0, 0.0, 0.0),
                     reply,

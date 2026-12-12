@@ -122,7 +122,7 @@ tafrigh lecture.mp3 --transcriber cohere --model v2-nano-q4_k_m -f words-json
 
 Alignment takes extra time. It runs only when you request a word format, so `-f all` alone skips it. With timings enabled, the ordinary subtitle cue for each aligned chunk starts at its first word and ends at its last. Times are estimates. If the model places a word entirely in the padding, tafrigh reserves a 10 ms frame for it at the speech boundary when space allows. Cohere does not report word confidence. For a local GGUF, tafrigh checks timing support and uses the same architecture-specific chunk default as the named model when it loads the file. Explicit `--max-chunk` values take precedence.
 
-GPU batches can group chunks differently between runs, which can change a few words. For a repeatable comparison with and without alignment, use `--cohere-batch-size 1` in both runs.
+GPU batches can group chunks differently between runs, which can change a few words. For controlled comparisons use `--cohere-fixed-batches --cohere-batch-size 8 --max-chunk 29` for both runs. This selects fixed windows (`--vad none`), groups consecutive chunks within each file, flushes the final partial group at EOF and logs the actual model SHA-256. CPU uses batch one. The extra file read and waiting for full groups can reduce throughput. This controls grouping, without guaranteeing bit-identical inference across devices or runtimes. To keep VAD and avoid grouping differences, use `--cohere-batch-size 1`.
 
 ## Audar-ASR V1
 

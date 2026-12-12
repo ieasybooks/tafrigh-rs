@@ -182,6 +182,7 @@ const USED_BY: &[(&str, &[Transcriber])] = &[
     ("--threads", &[Cohere, Audar, Tinyasr]),
     ("--model-dir", &[Cohere, Audar, Tinyasr]),
     ("--cohere-batch-size", &[Cohere]),
+    ("--cohere-fixed-batches", &[Cohere]),
     ("--audar-mmproj", &[Audar]),
 ];
 
@@ -466,7 +467,15 @@ fn cohere(args: &Args, typed: &Typed, word_timings: bool) -> Result<AudioRun, Va
         }
         ModelSource::Variant(_) => COHERE_CHUNKING,
     };
-    let audio = Audio::new(args, typed, chunking)?;
+    let mut audio = Audio::new(args, typed, chunking)?;
+    if models.cohere_fixed_batches {
+        if typed.contains("vad") && !matches!(args.segmentation.vad, cli::Vad::None) {
+            return Err(
+                ValidationError::field("--cohere-fixed-batches").reason("requires --vad none")
+            );
+        }
+        audio.segmenter = SegmenterConfig::FixedWindows(audio.chunks.max_chunk);
+    }
     audio.check_limit(tafrigh_cohere::MAX_AUDIO_DURATION, "Cohere")?;
     let language = match args.language.as_deref() {
         None => Language::default(),
@@ -497,6 +506,7 @@ fn cohere(args: &Args, typed: &Typed, word_timings: bool) -> Result<AudioRun, Va
     cohere.model_dir.clone_from(&models.model_dir);
     cohere.language = language;
     cohere.device = device;
+    cohere.fixed_batches = models.cohere_fixed_batches;
     if let Some(size) = models.cohere_batch_size {
         cohere.batch_size = size;
     }

@@ -201,6 +201,9 @@ Where the model runs: auto (this build's GPU when it works, otherwise the CPU), 
 \fB\-\-cohere\-batch\-size\fR \fI<N>\fR
 Maximum chunks in a Cohere GPU batch (1–64; default 8). CPU processes one at a time.
 .TP
+\fB\-\-cohere\-fixed\-batches\fR
+Compare Cohere models using fixed windows, consecutive per\-file batches and a logged model SHA\-256. Implies \-\-vad none.
+.TP
 \fB\-\-threads\fR \fI<N>\fR
 Native inference threads, at most the available CPU parallelism and 512. Omitted or 0: Cohere GPU uses available CPUs minus two (at least one), CPU at most eight. Audar uses all available CPUs for decoding, prefill and audio encoding. TinyASR recognizes this many chunks at once, one thread each (all available CPUs).
 .TP

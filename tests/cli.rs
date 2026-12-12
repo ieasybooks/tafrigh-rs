@@ -1534,3 +1534,42 @@ fn skipped_audio_never_loads_the_model() {
     std::fs::remove_file(&output).unwrap();
     assert_eq!(run().status.code(), Some(1));
 }
+
+#[cfg(feature = "cohere")]
+#[test]
+fn comparison_batches_require_fixed_windows_and_report_the_actual_digest() {
+    let output = cohere(&["--cohere-fixed-batches", "--vad", "silero"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("--vad none"),
+        "{}",
+        stderr(&output)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("test.wav");
+    let model = dir.path().join("model.gguf");
+    std::fs::write(&input, "dummy").unwrap();
+    std::fs::write(&model, "abc").unwrap();
+    let output = command()
+        .arg(&input)
+        .arg("--model")
+        .arg(&model)
+        .args([
+            "--transcriber",
+            "cohere",
+            "--cohere-fixed-batches",
+            "--cohere-batch-size",
+            "4",
+            "--device",
+            "cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        "{}",
+        stderr(&output)
+    );
+}

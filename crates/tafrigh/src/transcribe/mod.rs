@@ -53,6 +53,21 @@ pub trait ChunkRecognizer: Send + Sync {
     /// `chunk.samples` (padding included). Implementations handle their own retries.
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError>;
 
+    /// Group this many consecutive chunks per recording. None lets the recognizer
+    /// schedule independent requests. A final group can be smaller.
+    fn fixed_batch_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// One answer per input in order. Called for grouped requests.
+    async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
+        let mut results = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            results.push(self.recognize(chunk).await);
+        }
+        results
+    }
+
     /// Whether recognitions carry word timings, as required for gap resends.
     fn word_timings(&self) -> bool {
         true
@@ -126,6 +141,13 @@ impl<T: CaptionProvider + ?Sized> CaptionProvider for std::sync::Arc<T> {
 impl<T: ChunkRecognizer + ?Sized> ChunkRecognizer for std::sync::Arc<T> {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         (**self).recognize(chunk).await
+    }
+
+    fn fixed_batch_size(&self) -> Option<usize> {
+        (**self).fixed_batch_size()
+    }
+    async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
+        (**self).recognize_batch(chunks).await
     }
 
     fn word_timings(&self) -> bool {

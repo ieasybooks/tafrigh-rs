@@ -212,6 +212,71 @@ impl ChunkedTranscriber {
     }
 }
 
+struct FileResults<'a> {
+    engine: &'a ChunkedTranscriber,
+    media: &'a Path,
+    progress: &'a dyn Progress<TranscribeEvent>,
+    tally: Tally,
+    retries: std::collections::VecDeque<Request>,
+    segments: Vec<(usize, Segment)>,
+}
+impl FileResults<'_> {
+    fn record(
+        &mut self,
+        request: &Request,
+        result: Result<Recognition, crate::BoxError>,
+    ) -> Result<()> {
+        let Self {
+            engine,
+            media,
+            progress,
+            tally,
+            retries,
+            segments,
+        } = self;
+        let meta = ChunkMeta::of(&request.chunk);
+        let resent = matches!(request.kind, RequestKind::Resend);
+        match result {
+            Ok(recognition) => {
+                let recognized = meta.recognized(recognition);
+                tally.recognized(resent, recognized.segments.is_empty());
+                if resent {
+                    tracing::debug!(
+                        "chunk #{} resend {:.2}s–{:.2}s: {} segment(s)",
+                        meta.index,
+                        meta.start,
+                        meta.end,
+                        recognized.segments.len()
+                    );
+                } else {
+                    progress.report(TranscribeEvent::ChunkRecognized {
+                        index: meta.index,
+                        start: meta.start,
+                        end: meta.end,
+                        empty: recognized.segments.is_empty(),
+                    });
+                    if let Some(min_gap) = engine.options.resend_gaps.map(duration_to_samples)
+                        && recognized.timed
+                    {
+                        for again in engine.resends(request, &recognized.segments, min_gap) {
+                            tally.queued(&again);
+                            retries.push_back(again);
+                        }
+                    }
+                }
+                if resent && !recognized.segments.is_empty() {
+                    split_at_gap(segments, &meta);
+                }
+                segments.extend(recognized.segments.into_iter().map(|s| (meta.index, s)));
+            }
+            Err(source) => {
+                engine.failed(meta, resent, source, media, *progress)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Transcriber for ChunkedTranscriber {
     async fn transcribe(
@@ -241,68 +306,47 @@ impl Transcriber for ChunkedTranscriber {
             tx,
         };
         let producer_task = tokio::task::spawn_blocking(move || producer.run());
-        let resend_gap = self.options.resend_gaps.map(duration_to_samples);
 
+        let fixed = self
+            .recognizer
+            .fixed_batch_size()
+            .unwrap_or(1)
+            .clamp(1, max_in_flight);
+        let mut group = Vec::new();
         let mut inflight = FuturesUnordered::new();
-        let mut retries = std::collections::VecDeque::new();
-        let mut segments: Vec<(usize, Segment)> = Vec::new();
+
         let mut receiving = true;
-        let mut tally = Tally::default();
-        let outcome: Result<()> = loop {
-            while inflight.len() < max_in_flight {
-                let Some(again) = retries.pop_front() else {
+        let mut results = FileResults {
+            engine: self,
+            progress,
+            media,
+            tally: Tally::default(),
+            retries: std::collections::VecDeque::new(),
+            segments: Vec::new(),
+        };
+        let outcome: Result<()> = 'processing: loop {
+            if group.len() == fixed || (!receiving && !group.is_empty()) {
+                inflight.push(recognize(
+                    self.recognizer.clone(),
+                    std::mem::take(&mut group),
+                ));
+            }
+            while inflight.len().saturating_mul(fixed) < max_in_flight {
+                let Some(again) = results.retries.pop_front() else {
                     break;
                 };
-                inflight.push(recognize(self.recognizer.clone(), again));
+                inflight.push(recognize(self.recognizer.clone(), vec![again]));
             }
             tokio::select! {
                 biased;
-                Some((request, result)) = inflight.next(), if !inflight.is_empty() => {
-                    let request: Request = request;
-                    let meta = ChunkMeta::of(&request.chunk);
-                    let resent = matches!(request.kind, RequestKind::Resend);
-                    match result {
-                        Ok(recognition) => {
-                            let recognized = meta.recognized(recognition);
-                            tally.recognized(resent, recognized.segments.is_empty());
-                            if resent {
-                                tracing::debug!(
-                                    "chunk #{} resend {:.2}s–{:.2}s: {} segment(s)",
-                                    meta.index, meta.start, meta.end, recognized.segments.len()
-                                );
-                            } else {
-                                progress.report(TranscribeEvent::ChunkRecognized {
-                                    index: meta.index,
-                                    start: meta.start,
-                                    end: meta.end,
-                                    empty: recognized.segments.is_empty(),
-                                });
-                                if let Some(min_gap) = resend_gap
-                                    && recognized.timed
-                                {
-                                    for again in
-                                        self.resends(&request, &recognized.segments, min_gap)
-                                    {
-                                        tally.queued(&again);
-                                        retries.push_back(again);
-                                    }
-                                }
-                            }
-                            if resent && !recognized.segments.is_empty() {
-                                split_at_gap(&mut segments, &meta);
-                            }
-                            segments.extend(
-                                recognized.segments.into_iter().map(|s| (meta.index, s)),
-                            );
-                        }
-                        Err(source) => {
-                            if let Err(err) = self.failed(meta, resent, source, media, progress) {
-                                break Err(err);
-                            }
+                Some(answers) = inflight.next(), if !inflight.is_empty() => {
+                    for (request, result) in answers {
+                        if let Err(err) = results.record(&request, result) {
+                            break 'processing Err(err);
                         }
                     }
                 }
-                message = rx.recv(), if receiving && inflight.len() < max_in_flight => match message {
+                message = rx.recv(), if receiving && inflight.len() < max_in_flight && (fixed == 1 || inflight.is_empty()) => match message {
                     Some(Produced::Chunk(request)) => {
                         let meta = ChunkMeta::of(&request.chunk);
                         progress.report(TranscribeEvent::ChunkQueued {
@@ -310,8 +354,8 @@ impl Transcriber for ChunkedTranscriber {
                             start: meta.start,
                             end: meta.end,
                         });
-                        tally.queued(&request);
-                        inflight.push(recognize(self.recognizer.clone(), *request));
+                        results.tally.queued(&request);
+                        group.push(*request);
                     }
                     Some(Produced::Decoded(seconds)) => {
                         progress.report(TranscribeEvent::Decoded { seconds });
@@ -326,6 +370,11 @@ impl Transcriber for ChunkedTranscriber {
         };
         drop(rx);
         drop(inflight);
+        let FileResults {
+            tally,
+            mut segments,
+            ..
+        } = results;
         tracing::debug!("{}: {tally}", media.display());
 
         let decoding = task_result(producer_task.await);
@@ -455,10 +504,21 @@ enum RequestKind {
 
 async fn recognize(
     recognizer: Arc<dyn ChunkRecognizer>,
-    request: Request,
-) -> (Request, std::result::Result<Recognition, crate::BoxError>) {
-    let result = recognizer.recognize(&request.chunk).await;
-    (request, result)
+    requests: Vec<Request>,
+) -> Vec<(Request, std::result::Result<Recognition, crate::BoxError>)> {
+    if requests.len() == 1 {
+        let result = recognizer.recognize(&requests[0].chunk).await;
+        return requests.into_iter().zip([result]).collect();
+    }
+    let chunks: Vec<_> = requests.iter().map(|r| &r.chunk).collect();
+    let results = recognizer.recognize_batch(&chunks).await;
+    if results.len() != requests.len() {
+        return requests
+            .into_iter()
+            .map(|r| (r, Err("batch response count did not match requests".into())))
+            .collect();
+    }
+    requests.into_iter().zip(results).collect()
 }
 
 impl Request {
