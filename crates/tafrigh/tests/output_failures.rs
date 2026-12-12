@@ -385,3 +385,25 @@ async fn existing_outputs_are_skipped_only_when_all_requested_files_exist() {
     files.sort();
     assert_eq!(files, ["talk.srt", "talk.txt"]);
 }
+
+#[tokio::test]
+async fn input_is_never_reserved_as_an_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let input = media(root, "recording.txt", "source");
+    let other = media(root, "recording.wav", "other");
+    let report = Tafrigh::builder(RecordingTranscriber::default())
+        .output(writer())
+        .output_mode(OutputMode::SideBySide)
+        .build()
+        .run(
+            [Input::Path(other), Input::Path(input.clone())],
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.failures(), 0);
+    assert_eq!(std::fs::read_to_string(input).unwrap(), "source");
+    assert_text(&root.join("recording-2.txt"), "other");
+    assert_text(&root.join("recording-3.txt"), "source");
+}

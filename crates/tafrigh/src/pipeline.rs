@@ -344,6 +344,9 @@ impl Tafrigh {
             });
             let total = items.len();
             for (position, item) in items.into_iter().enumerate() {
+                if let Media::File(path) = &item.media {
+                    layout.protect_input(path)?;
+                }
                 let directory = if matches!(self.backend, Backend::Captions(_))
                     && self.output_mode == OutputMode::SideBySide
                 {

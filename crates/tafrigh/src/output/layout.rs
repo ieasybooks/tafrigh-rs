@@ -131,11 +131,23 @@ impl Layout {
         Ok(dir)
     }
 
+    pub fn protect_input(&mut self, path: &Path) -> Result<()> {
+        if let Some(name) = path.file_name() {
+            self.reserved
+                .insert(path_key(&normalize_dir(parent(path))?.join(name)));
+        }
+        if let Ok(real) = path.canonicalize() {
+            self.reserved.insert(path_key(&real));
+        }
+        Ok(())
+    }
+
     pub fn plan(&mut self, item: &MediaItem, dir: &Path) -> Result<Target> {
         self.reserve(dir, &item.id)
     }
 
     pub fn downloaded(&mut self, path: &Path) -> Result<Target> {
+        self.protect_input(path)?;
         let dir = self.require_directory(parent(path))?;
         let name = path
             .file_stem()
