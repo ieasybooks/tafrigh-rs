@@ -32,16 +32,17 @@ Pass cookies, JavaScript runtime settings and playlist selection through `--yt-d
 
 ## Cohere Transcribe
 
-`--transcriber cohere` runs Cohere's speech recognition on your machine through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp), with one of two models: [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026) (V1, the default) or [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2). Both recognize Modern Standard Arabic, the major dialects and Arabic–English code-switching, or English with `-l en`. It needs ffmpeg, and the network only to download the model.
+`--transcriber cohere` runs Cohere's speech recognition on your machine through [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Choose [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026) (V1, the default), [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2) or [2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano). All three recognize Modern Standard Arabic, the major dialects and Arabic–English code-switching, or English with `-l en`. It needs ffmpeg, and the network only to download the model.
 
 ```sh
 tafrigh lecture.mp3 --transcriber cohere -f srt,txt
 tafrigh lectures/ --transcriber cohere --model v2-q8_0 -r -o transcripts
+tafrigh lecture.mp3 --transcriber cohere --model v2-nano-q4_k_m --device cpu
 ```
 
 ### Models
 
-`--model` picks a variant, downloaded on first use: V1 from [handy-computer/cohere-transcribe-arabic-07-2026-gguf](https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf), and V2, whose names start with `v2-`, from [handy-computer/cohere-transcribe-2.0-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf). tafrigh pins each repository revision and each file's SHA-256, and checks the hash after downloading.
+`--model` picks a variant to download on first use. V1 comes from [handy-computer/cohere-transcribe-arabic-07-2026-gguf](https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf), V2 from [handy-computer/cohere-transcribe-2.0-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf) and Nano from [handy-computer/cohere-transcribe-2.0-nano-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf). tafrigh pins each repository revision and each file's SHA-256, and checks the hash after downloading.
 
 | Variant | Size | WER on FLEURS Arabic |
 |---|---|---|
@@ -54,16 +55,16 @@ tafrigh lectures/ --transcriber cohere --model v2-q8_0 -r -o transcripts
 
 The error rates come from transcribe.cpp's [model page](https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/cohere-transcribe-arabic-07-2026.md) (428 Egyptian Arabic clips). See [Speed and accuracy](#speed-and-accuracy) for tafrigh's own measurements.
 
-| V2 variant | Size |
-|---|---|
-| `v2-bf16` | 4.34 GB |
-| `v2-f16` | 4.34 GB |
-| `v2-q8_0` | 2.35 GB |
-| `v2-q6_k` | 1.84 GB |
-| `v2-q5_k_m` | 1.66 GB |
-| `v2-q4_k_m` | 1.40 GB |
+| V2 variant | Size | V2 Nano variant | Size |
+|---|---|---|---|
+| `v2-bf16` | 4.34 GB | `v2-nano-bf16` | 942 MB |
+| `v2-f16` | 4.34 GB | `v2-nano-f16` | 942 MB |
+| `v2-q8_0` | 2.35 GB | `v2-nano-q8_0` | 528 MB |
+| `v2-q6_k` | 1.84 GB | `v2-nano-q6_k` | 421 MB |
+| `v2-q5_k_m` | 1.66 GB | `v2-nano-q5_k_m` | 386 MB |
+| `v2-q4_k_m` | 1.40 GB | `v2-nano-q4_k_m` | 335 MB |
 
-transcribe.cpp's [V2 model page](https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/cohere-transcribe-2.0.md) reports 9.19% WER on FLEURS Arabic for `v2-q8_0`, and every V2 precision within 0.03 points of BF16 on LibriSpeech. On 100 Arabic lectures, khutbas and Quran lessons, `v2-bf16` made fewer errors on the Quran verses quoted in them than `bf16` (4.2% against 5.9% of words) and wrote fewer repetition loops. On an RTX 4070 with GPU batch 32, the whole CLI took 13 s per hour of that audio with `v2-bf16` and 12 s with `bf16`. V2 also knows other languages, but tafrigh only offers `ar` and `en`.
+transcribe.cpp's [V2 model page](https://github.com/handy-computer/transcribe.cpp/blob/main/docs/models/cohere-transcribe-2.0.md) reports 9.19% WER on FLEURS Arabic for `v2-q8_0`, and every full-size V2 precision within 0.03 points of BF16 on LibriSpeech. On 100 Arabic lectures, khutbas and Quran lessons, `v2-bf16` made fewer errors on the Quran verses quoted in them than `bf16` (4.2% against 5.9% of words) and wrote fewer repetition loops. On an RTX 4070 with GPU batch 32, the whole CLI took 13 s per hour of that audio with `v2-bf16` and 12 s with `bf16`. V2 also knows other languages, but tafrigh only offers `ar` and `en`.
 
 Models are kept in `tafrigh/models` in the user cache folder: `$XDG_CACHE_HOME` or `~/.cache` on Linux, and `~/Library/Caches` on macOS. Use `--model-dir` to keep them elsewhere, or pass a local `.gguf` file to `--model`.
 
@@ -399,7 +400,7 @@ To process files, folders and URLs into transcript files, use `tafrigh::Tafrigh:
 
 Custom chunk recognizers declare whether their results carry word timings through `ChunkRecognizer::word_timings()` (true by default). `ChunkOptions::resend_gaps` resends speech a recognizer skipped, which needs word timings; it is off by default, and the CLI turns it on for Wit. Untimed text becomes one segment covering its chunk.
 
-The `tafrigh-cohere` library recognizes Arabic (`ar`, the default) or English (`en`) locally with Cohere Transcribe Arabic 07-2026 or Cohere Transcribe 2.0. Select a variant or load a local `.gguf` file of either model and pair it with the same core pipeline:
+The `tafrigh-cohere` library recognizes Arabic (`ar`, the default) or English (`en`) locally with Cohere Transcribe Arabic 07-2026, 2.0 or 2.0 Nano. Select a variant or load a local `.gguf` file and pair it with the same core pipeline.
 
 ```rust
 use tafrigh::segment::silero::{SileroConfig, SileroSegmenter};
@@ -418,11 +419,11 @@ CUDA builds need the NVIDIA CUDA toolkit and its runtime libraries. CMake locate
 
 Concurrent Cohere calls share one session and collect into batches up to `CohereConfig::batch_size` (8 by default); a partial batch flushes after `batch_wait` (10 ms). CPU runs one request at a time. A larger GPU batch needs more memory and can change numerical results. When the model repeats itself or reaches its token limit, the chunk keeps the text produced until then (transcribe.cpp drops the repeats, for V2 through tafrigh's runtime patch) and a warning is logged. The small `cargo run -p tafrigh-cohere --release --example transcribe -- MODEL.gguf OUTPUT_DIR INPUT...` example writes text for files and folders using Silero and the core pipeline; add `--device gpu`, `--batch-size 8`, `--threads 4`, or `--chunk-seconds 30 --merge` to compare settings.
 
-Model names are `bf16`, `f16`, `q8_0` (the default), `q6_k`, `q5_k_m` and `q4_k_m` for V1, and the same with a `v2-` prefix for V2. `CohereConfig::default()` selects V1 Q8_0; `CohereConfig::new("/path/to/model.gguf")` uses an existing file directly. Downloaded variants come from the ungated `handy-computer/cohere-transcribe-arabic-07-2026-gguf` and `handy-computer/cohere-transcribe-2.0-gguf` repositories at the immutable `MODEL_REVISION` and `V2_MODEL_REVISION`, with each file's SHA-256 and size pinned in code. Weights are Apache-2.0 and are not bundled in binaries.
+Model names are `bf16`, `f16`, `q8_0` (the default), `q6_k`, `q5_k_m` and `q4_k_m` for V1. Use the same names with a `v2-` prefix for V2 or `v2-nano-` for Nano. `CohereConfig::default()` selects V1 Q8_0; `CohereConfig::new("/path/to/model.gguf")` uses an existing file directly. The [model repositories](#models) are pinned at `MODEL_REVISION`, `V2_MODEL_REVISION` and `V2_NANO_MODEL_REVISION`, with each file's SHA-256 and size pinned in code. Weights are Apache-2.0 and are not bundled in binaries.
 
 On CPU and Metal, the native runtime can memory-map model weights. Keep the model file unchanged while tafrigh uses it; replace it through a new file and rename instead of overwriting it in place. The built-in downloader already writes a temporary file and renames it.
 
-The default model directory is `$XDG_CACHE_HOME/tafrigh/models` on Linux (falling back to `~/.cache/tafrigh/models`) or `~/Library/Caches/tafrigh/models` on macOS. Set `config.model_dir = Some(path)` to override it; there is no tafrigh-specific cache environment variable. Files live under `cohere-transcribe-arabic-07-2026/` and `cohere-transcribe-2.0/`. Downloads stream to `<file>.part`, verify size and SHA-256, then rename into place. A per-file lock coordinates concurrent processes. Failed downloads remove the partial file; a partial file left by process cancellation is restarted on the next attempt. An existing final file with the right size skips downloading and rehashing. Remove that file to force a fresh verified download if it was modified.
+The default model directory is `$XDG_CACHE_HOME/tafrigh/models` on Linux (falling back to `~/.cache/tafrigh/models`) or `~/Library/Caches/tafrigh/models` on macOS. Set `config.model_dir = Some(path)` to override it; there is no tafrigh-specific cache environment variable. Files live under `cohere-transcribe-arabic-07-2026/`, `cohere-transcribe-2.0/` and `cohere-transcribe-2.0-nano/`. Downloads stream to `<file>.part`, verify size and SHA-256, then rename into place. A per-file lock coordinates concurrent processes. Failed downloads remove the partial file; a partial file left by process cancellation is restarted on the next attempt. An existing final file with the right size skips downloading and rehashing. Remove that file to force a fresh verified download if it was modified.
 
 `CohereRecognizer::load_with_progress(config, |progress| { /* progress.downloaded, progress.total */ }).await?` reports downloaded bytes for a CLI or application progress bar. `ModelSource::resolve` can also download weights without loading the model. Callbacks should return promptly and are not invoked for local or already cached files.
 

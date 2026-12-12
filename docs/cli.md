@@ -138,7 +138,7 @@ Inputs can be media files, folders of media files, or URLs (videos, playlists, c
   **Default:** `20240304`
 
 ### Local models
-- **`--model <VARIANT|FILE>`** — Model variant or local .gguf decoder file. Cohere Transcribe Arabic (V1): bf16, f16, q8_0 (default), q6_k, q5_k_m or q4_k_m; Cohere Transcribe 2.0: the same with a v2- prefix, such as v2-q8_0. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16, flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
+- **`--model <VARIANT|FILE>`** — Model variant or local .gguf decoder file. Cohere V1 accepts bf16, f16, q8_0 (default), q6_k, q5_k_m or q4_k_m. Prefix the same names with v2- for Cohere Transcribe 2.0 or v2-nano- for 2.0 Nano, e.g. v2-nano-q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16, flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
 - **`--audar-mmproj <FILE>`** — BF16 Audar audio encoder .gguf file, required only with a local --model decoder. Named variants download their matching encoder automatically.
 - **`--device <DEVICE>`** — Where the model runs: auto (this build's GPU when it works, otherwise the CPU), cpu, gpu (fail without one), or gpu:N for the Nth GPU, counting from 0.
 

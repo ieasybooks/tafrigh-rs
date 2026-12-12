@@ -12,9 +12,17 @@ use crate::CohereError;
 pub const MODEL_REVISION: &str = "11a54d6895f94cce78d0ece142b8e552e7822539";
 /// Immutable revision of the official transcribe.cpp GGUF distribution of Cohere Transcribe 2.0.
 pub const V2_MODEL_REVISION: &str = "c5ee570b152bafdede71a08da15a10526d889209";
+/// Immutable revision of the Cohere Transcribe 2.0 Nano GGUF distribution.
+pub const V2_NANO_MODEL_REVISION: &str = "e964315c3683c5c767418452ccce0819f455ac11";
 
-/// Published Cohere GGUF variants: Cohere Transcribe Arabic 07-2026 (V1) and Cohere
-/// Transcribe 2.0 (V2), each in six precisions. V1 `Q8_0` is the default.
+enum Family {
+    V1,
+    V2,
+    V2Nano,
+}
+
+/// Cohere Transcribe Arabic 07-2026 (V1), 2.0 (V2) and 2.0 Nano, each in six precisions.
+/// V1 `Q8_0` is the default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelVariant {
     /// V1, brain floating point, 16-bit weights.
@@ -40,13 +48,25 @@ pub enum ModelVariant {
     V2Q6K,
     /// V2, mixed five-bit K quantization.
     V2Q5KM,
-    /// V2, mixed four-bit K quantization, the smallest variant.
+    /// V2, mixed four-bit K quantization.
     V2Q4KM,
+    /// V2 Nano, brain floating point, 16-bit weights.
+    V2NanoBf16,
+    /// V2 Nano, half-precision floating point weights.
+    V2NanoF16,
+    /// V2 Nano, eight-bit quantization.
+    V2NanoQ8,
+    /// V2 Nano, six-bit K quantization.
+    V2NanoQ6K,
+    /// V2 Nano, mixed five-bit K quantization.
+    V2NanoQ5KM,
+    /// V2 Nano, mixed four-bit K quantization.
+    V2NanoQ4KM,
 }
 
 impl ModelVariant {
-    /// All supported variants: V1 then V2, each in decreasing precision order.
-    pub const ALL: [Self; 12] = [
+    /// All supported variants in decreasing precision order within each family.
+    pub const ALL: [Self; 18] = [
         Self::Bf16,
         Self::F16,
         Self::Q8,
@@ -59,6 +79,12 @@ impl ModelVariant {
         Self::V2Q6K,
         Self::V2Q5KM,
         Self::V2Q4KM,
+        Self::V2NanoBf16,
+        Self::V2NanoF16,
+        Self::V2NanoQ8,
+        Self::V2NanoQ6K,
+        Self::V2NanoQ5KM,
+        Self::V2NanoQ4KM,
     ];
 
     /// Name accepted by model selection.
@@ -76,41 +102,59 @@ impl ModelVariant {
             Self::V2Q6K => "v2-q6_k",
             Self::V2Q5KM => "v2-q5_k_m",
             Self::V2Q4KM => "v2-q4_k_m",
+            Self::V2NanoBf16 => "v2-nano-bf16",
+            Self::V2NanoF16 => "v2-nano-f16",
+            Self::V2NanoQ8 => "v2-nano-q8_0",
+            Self::V2NanoQ6K => "v2-nano-q6_k",
+            Self::V2NanoQ5KM => "v2-nano-q5_k_m",
+            Self::V2NanoQ4KM => "v2-nano-q4_k_m",
         }
     }
 
-    /// Whether this is a Cohere Transcribe 2.0 variant.
+    fn family(self) -> Family {
+        match self {
+            Self::Bf16 | Self::F16 | Self::Q8 | Self::Q6K | Self::Q5KM | Self::Q4KM => Family::V1,
+            Self::V2Bf16 | Self::V2F16 | Self::V2Q8 | Self::V2Q6K | Self::V2Q5KM | Self::V2Q4KM => {
+                Family::V2
+            }
+            Self::V2NanoBf16
+            | Self::V2NanoF16
+            | Self::V2NanoQ8
+            | Self::V2NanoQ6K
+            | Self::V2NanoQ5KM
+            | Self::V2NanoQ4KM => Family::V2Nano,
+        }
+    }
+
+    /// Whether this uses the Cohere Transcribe 2.0 architecture, including Nano.
     pub fn is_v2(self) -> bool {
-        matches!(
-            self,
-            Self::V2Bf16 | Self::V2F16 | Self::V2Q8 | Self::V2Q6K | Self::V2Q5KM | Self::V2Q4KM
-        )
+        matches!(self.family(), Family::V2 | Family::V2Nano)
     }
 
     /// Hugging Face repository of this variant's GGUF distribution.
     pub fn repository(self) -> &'static str {
-        if self.is_v2() {
-            "handy-computer/cohere-transcribe-2.0-gguf"
-        } else {
-            "handy-computer/cohere-transcribe-arabic-07-2026-gguf"
+        match self.family() {
+            Family::V1 => "handy-computer/cohere-transcribe-arabic-07-2026-gguf",
+            Family::V2 => "handy-computer/cohere-transcribe-2.0-gguf",
+            Family::V2Nano => "handy-computer/cohere-transcribe-2.0-nano-gguf",
         }
     }
 
-    /// Pinned repository revision: [`MODEL_REVISION`] or [`V2_MODEL_REVISION`].
+    /// Pinned repository revision for this model.
     pub fn revision(self) -> &'static str {
-        if self.is_v2() {
-            V2_MODEL_REVISION
-        } else {
-            MODEL_REVISION
+        match self.family() {
+            Family::V1 => MODEL_REVISION,
+            Family::V2 => V2_MODEL_REVISION,
+            Family::V2Nano => V2_NANO_MODEL_REVISION,
         }
     }
 
     /// Cache folder shared by every precision of this model.
     fn folder(self) -> &'static str {
-        if self.is_v2() {
-            "cohere-transcribe-2.0"
-        } else {
-            "cohere-transcribe-arabic-07-2026"
+        match self.family() {
+            Family::V1 => "cohere-transcribe-arabic-07-2026",
+            Family::V2 => "cohere-transcribe-2.0",
+            Family::V2Nano => "cohere-transcribe-2.0-nano",
         }
     }
 
@@ -176,6 +220,36 @@ impl ModelVariant {
                 "cohere-transcribe-2.0-Q4_K_M.gguf",
                 "27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890",
                 1_404_711_296,
+            ),
+            Self::V2NanoBf16 => (
+                "cohere-transcribe-2.0-nano-BF16.gguf",
+                "990033e5cfc4c819748a7e639e7febd901fa07e29708828a89d638411eb814c8",
+                941_902_880,
+            ),
+            Self::V2NanoF16 => (
+                "cohere-transcribe-2.0-nano-F16.gguf",
+                "05349ae07c7278173f733ee443a6f8e094e13ed2172c63ff4ec7e652696011aa",
+                941_902_880,
+            ),
+            Self::V2NanoQ8 => (
+                "cohere-transcribe-2.0-nano-Q8_0.gguf",
+                "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
+                527_797_280,
+            ),
+            Self::V2NanoQ6K => (
+                "cohere-transcribe-2.0-nano-Q6_K.gguf",
+                "367ab6e7dabc0e9c439281fa65565fc47a81080bb8c7cbaafd754d6e8fd2ffaf",
+                420_820_000,
+            ),
+            Self::V2NanoQ5KM => (
+                "cohere-transcribe-2.0-nano-Q5_K_M.gguf",
+                "b4777c482d026ef4f9b9df26692e41abf0a214cf4324ebbee86756e97c16286f",
+                385_788_960,
+            ),
+            Self::V2NanoQ4KM => (
+                "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
+                "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81",
+                334_728_224,
             ),
         };
         ModelMetadata {
@@ -296,15 +370,16 @@ mod tests {
             assert_eq!(Path::new(metadata.filename).extension().unwrap(), "gguf");
             assert_eq!(metadata.sha256.len(), 64);
             assert!(metadata.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
-            assert!(metadata.size > 1_000_000_000);
+            if variant.name().starts_with("v2-nano-") {
+                assert!((300_000_000..1_000_000_000).contains(&metadata.size));
+            } else {
+                assert!(metadata.size > 1_000_000_000);
+            }
         }
         assert!("q3".parse::<ModelVariant>().is_err());
         assert!("v2".parse::<ModelVariant>().is_err());
-        let v2: Vec<_> = ModelVariant::ALL
-            .into_iter()
-            .filter(|v| v.is_v2())
-            .collect();
-        assert_eq!(v2.len(), 6);
+        assert!("v2-nano".parse::<ModelVariant>().is_err());
+        assert_eq!(ModelVariant::ALL.iter().filter(|v| v.is_v2()).count(), 12);
         for variant in ModelVariant::ALL {
             assert_eq!(variant.is_v2(), variant.name().starts_with("v2-"));
             assert_eq!(
@@ -313,6 +388,30 @@ mod tests {
                     .metadata()
                     .filename
                     .starts_with("cohere-transcribe-2.0-")
+            );
+        }
+    }
+
+    #[test]
+    fn nano_variants_resolve_to_their_own_distribution() {
+        for precision in ["bf16", "f16", "q8_0", "q6_k", "q5_k_m", "q4_k_m"] {
+            let name = format!("v2-nano-{precision}");
+            let ModelSource::Variant(variant) = ModelSource::from(name) else {
+                panic!("Nano model treated as a path");
+            };
+            assert!(variant.is_v2());
+            assert_eq!(
+                variant.repository(),
+                "handy-computer/cohere-transcribe-2.0-nano-gguf"
+            );
+            assert_eq!(variant.revision(), V2_NANO_MODEL_REVISION);
+            assert_eq!(variant.folder(), "cohere-transcribe-2.0-nano");
+            assert_eq!(
+                variant.metadata().filename,
+                format!(
+                    "cohere-transcribe-2.0-nano-{}.gguf",
+                    precision.to_ascii_uppercase()
+                )
             );
         }
     }

@@ -1,5 +1,6 @@
 //! Local [Cohere Transcribe Arabic 07-2026](https://huggingface.co/CohereLabs/cohere-transcribe-arabic-07-2026)
-//! (V1) and [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2)
+//! (V1), [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) (V2)
+//! and [2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
 //! speech recognition through transcribe.cpp.
 //!
 //! [`CohereRecognizer`] implements [`tafrigh::ChunkRecognizer`]. It accepts mono 16 kHz
@@ -14,8 +15,8 @@
 //! The `cuda` feature enables NVIDIA GPUs; the bundled runtime enables Metal on Apple by default.
 //! Building requires `CMake` and a C++ compiler. Model weights are not bundled.
 //!
-//! Select a pinned [`ModelVariant`] (V1 `Q8_0` by default, `v2-` names for V2) or a local
-//! [`ModelSource::Local`] file of either model. Both stop a chunk that starts repeating itself
+//! Select a pinned [`ModelVariant`] (V1 `Q8_0` by default, `v2-` for V2, `v2-nano-` for Nano)
+//! or a [`ModelSource::Local`] file. All models stop a chunk that starts repeating itself
 //! and keep the text before the repeats.
 //! Variants download on first use into [`tafrigh::models::default_model_dir`], with streaming SHA-256
 //! verification before publication. [`CohereConfig::model_dir`] overrides the cache location;
@@ -40,6 +41,7 @@ pub use config::{CohereConfig, Language, MAX_BATCH_SIZE};
 pub use error::CohereError;
 pub use model::{
     DownloadProgress, MODEL_REVISION, ModelMetadata, ModelSource, ModelVariant, V2_MODEL_REVISION,
+    V2_NANO_MODEL_REVISION,
 };
 pub use recognizer::{CohereRecognizer, MAX_AUDIO_DURATION};
 pub use tafrigh::models::{Device, MAX_THREADS};
