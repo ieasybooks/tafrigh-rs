@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -470,12 +471,13 @@ impl Tafrigh {
             }
             Destination::Unusable(err) => return Err(err),
         };
-        let (media, segments) = self
+        let (media, segments, skipped) = self
             .transcribe_item(&item, info, run.events, download, sent)
             .await?;
         Ok(Outcome::Transcribed(Transcript {
             target,
             media,
+            skipped,
             segments,
         }))
     }
@@ -509,17 +511,21 @@ impl Tafrigh {
         events: &dyn Progress<Event>,
         download: Option<PrefetchedDownload>,
         sent: &Signal,
-    ) -> Result<(Option<PathBuf>, Vec<Segment>)> {
+    ) -> Result<(Option<PathBuf>, Vec<Segment>, usize)> {
         let transcriber = match &self.backend {
             Backend::Captions(provider) => {
                 events.report(Event::FetchingCaptions { item: info.clone() });
                 let segments = provider.fetch(item, &self.ytdlp).await?;
-                return Ok((None, segments));
+                return Ok((None, segments, 0));
             }
             Backend::Media(transcriber) => transcriber,
         };
         let path = self.media_path(item, info, events, download).await?;
+        let skipped = AtomicUsize::new(0);
         let progress = |event: TranscribeEvent| {
+            if matches!(event, TranscribeEvent::ChunkSkipped { .. }) {
+                skipped.fetch_add(1, Ordering::Relaxed);
+            }
             if matches!(event, TranscribeEvent::Segmented { .. }) {
                 sent.fire();
             }
@@ -529,7 +535,7 @@ impl Tafrigh {
             });
         };
         let segments = transcriber.transcribe(&path, &progress).await?;
-        Ok((Some(path), segments))
+        Ok((Some(path), segments, skipped.into_inner()))
     }
 
     async fn media_path(
@@ -613,6 +619,7 @@ impl Tafrigh {
             target,
             media,
             segments,
+            skipped,
         } = transcript;
         if self.output.needs_words()
             && !segments.is_empty()
@@ -623,7 +630,12 @@ impl Tafrigh {
                 info.id
             );
         }
-        let written = self.output.write(&target.dir, &target.name, &segments)?;
+        let written =
+            self.output
+                .write_result(&target.dir, &target.name, &segments, skipped == 0)?;
+        if skipped > 0 {
+            return Err(Error::Incomplete { skipped });
+        }
         if self.sample > 0 {
             for segment in written.segments {
                 samples.push(SampleRow {
@@ -711,6 +723,7 @@ struct Transcript {
     target: Target,
     /// The media file transcribed; `None` for captions.
     media: Option<PathBuf>,
+    skipped: usize,
     segments: Vec<Segment>,
 }
 

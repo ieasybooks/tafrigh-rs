@@ -322,7 +322,7 @@ usage generate manpage -f tafrigh.usage.kdl > tafrigh.1
 - **Quran recitation.** Silero scores some recitation, especially melodic (mujawwad) recitation, as silence, and audio it rejects never reaches the recognizer. The default `--vad-threshold` is therefore 0.15 rather than Silero's own 0.5. On 500 Arabic clips this lowered word errors from 24.4% to 22.3% with Cohere (Quran clips: 24.8% to 16.5%) and from 32.2% to 31.5–32.0% with Wit, with no text produced on 19 minutes of silence, noise and music at either setting. Even 0.15 still skips parts of melodic recitation.
 - **Damaged media.** FFmpeg stops on decoding errors so a truncated transcript cannot be mistaken for a complete recording. Repair or re-export the input before retrying.
 - **Interrupted?** Rerun the same command with `--skip-existing`; finished items are kept.
-- **A chunk that keeps failing** fails its file, so a rerun gives a complete transcript. `--on-chunk-error skip` leaves the chunk out instead.
+- **A chunk that keeps failing** fails its file, so a rerun gives a complete transcript. `--on-chunk-error skip` keeps the partial outputs, reports the affected item as incomplete (exit 3) and makes the next `--skip-existing` run retry it. Silent chunks and failed optional gap retries do not mark the item incomplete.
 
 Exit codes: `0` success, `1` error, `2` invalid arguments, `3` some items failed, `130` interrupted.
 

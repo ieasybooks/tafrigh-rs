@@ -428,3 +428,54 @@ async fn skipped_run_preserves_samples() {
     ));
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
+
+#[tokio::test]
+async fn skip_failed_chunk_leaves_incomplete_until_success() {
+    struct Partial;
+    #[async_trait::async_trait]
+    impl Transcriber for Partial {
+        async fn transcribe(
+            &self,
+            _: &Path,
+            p: &dyn Progress<TranscribeEvent>,
+        ) -> Result<Vec<Segment>> {
+            p.report(TranscribeEvent::ChunkSkipped {
+                index: 0,
+                start: 0.,
+                end: 1.,
+                error: Arc::new(std::io::Error::other("failed")),
+            });
+            Ok(vec![])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = media(dir.path(), "clip.wav", "restored");
+    let run = |builder: tafrigh::TafrighBuilder| {
+        builder
+            .output(writer())
+            .skip_existing(true)
+            .output_mode(OutputMode::SideBySide)
+            .build()
+    };
+    let inputs = [Input::Path(path.clone())];
+    let partial = run(Tafrigh::builder(Partial))
+        .run(inputs.clone(), &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(partial.failures(), 1);
+    assert_text(&path.with_extension("txt"), "");
+    let healthy = run(Tafrigh::builder(RecordingTranscriber::default()));
+    assert_eq!(
+        healthy
+            .run(inputs.clone(), &NoProgress)
+            .await
+            .unwrap()
+            .failures(),
+        0
+    );
+    assert_text(&path.with_extension("txt"), "restored");
+    assert!(matches!(
+        healthy.run(inputs, &NoProgress).await.unwrap().items[0].status,
+        ItemStatus::Skipped
+    ));
+}

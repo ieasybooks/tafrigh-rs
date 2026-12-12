@@ -101,6 +101,15 @@ impl OutputWriter {
 
     /// Writes every format for `id` into `dir`, each file atomically.
     pub fn write(&self, dir: &Path, id: &str, segments: &[Segment]) -> Result<Written> {
+        self.write_result(dir, id, segments, true)
+    }
+    pub(crate) fn write_result(
+        &self,
+        dir: &Path,
+        id: &str,
+        segments: &[Segment],
+        complete: bool,
+    ) -> Result<Written> {
         std::fs::create_dir_all(dir)
             .map_err(|err| Error::io(format!("creating {}", dir.display()), err))?;
         let compacted = compact(segments, self.min_words);
@@ -118,9 +127,11 @@ impl OutputWriter {
             temp.persist(path)
                 .map_err(|e| Error::io(format!("writing {}", path.display()), e.error))?;
         }
-        for marker in markers {
-            std::fs::remove_file(&marker)
-                .map_err(|e| Error::io(format!("finishing {}", marker.display()), e))?;
+        if complete {
+            for marker in markers {
+                std::fs::remove_file(&marker)
+                    .map_err(|e| Error::io(format!("finishing {}", marker.display()), e))?;
+            }
         }
         Ok(Written {
             files,
