@@ -36,7 +36,8 @@ impl fmt::Debug for WitRecognizer {
 impl WitRecognizer {
     /// Validates the configuration, checks that ffmpeg can encode Opus when Opus is sent, and
     /// looks up the apps' language when not given.
-    pub async fn new(config: WitConfig) -> Result<Self, WitError> {
+    pub async fn new(mut config: WitConfig) -> Result<Self, WitError> {
+        config.tokens = crate::config::distinct_tokens(config.tokens);
         config.validate()?;
         if config.audio_format == AudioFormat::Opus {
             audio::check_opus(&config.ffmpeg).await?;

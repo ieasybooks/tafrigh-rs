@@ -71,6 +71,15 @@ pub struct WitConfig {
     pub ffmpeg: PathBuf,
 }
 
+pub(crate) fn distinct_tokens(tokens: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tokens
+        .into_iter()
+        .map(|token| token.into().trim().to_owned())
+        .filter(|token| !token.is_empty() && seen.insert(token.clone()))
+        .collect()
+}
+
 impl WitConfig {
     /// Concurrent requests per token that keep up with `requests_per_second` when each request
     /// carries up to `request` of audio. Wit answers at about the pace of the audio, and upload
@@ -81,18 +90,14 @@ impl WitConfig {
             .clamp(1.0, 64.0) as usize
     }
 
-    /// Defaults for the given tokens; blank tokens are dropped.
+    /// Defaults for the given tokens. Blank tokens and repeats are dropped.
     pub fn new<I, S>(tokens: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         Self {
-            tokens: tokens
-                .into_iter()
-                .map(|token| token.into().trim().to_owned())
-                .filter(|token| !token.is_empty())
-                .collect(),
+            tokens: distinct_tokens(tokens),
             language: None,
             endpoint: Endpoint::default(),
             api_url: "https://api.wit.ai".into(),
@@ -198,6 +203,12 @@ mod tests {
             debug.contains("[2 redacted]") && !debug.contains("secret"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn repeated_tokens_share_one_budget() {
+        let c = WitConfig::new(["token", "other", " token ", "other", ""]);
+        assert_eq!(c.tokens, ["token", "other"]);
     }
 
     #[test]
