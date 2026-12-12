@@ -316,7 +316,7 @@ fn vtt_timestamp(seconds: f64) -> String {
 
 /// Hours, minutes, seconds and milliseconds in `seconds`, rounded to the millisecond.
 fn clock(seconds: f64) -> (u64, u64, u64, u64) {
-    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let total_ms = crate::types::timestamp_millis(seconds);
     (
         total_ms / 3_600_000,
         total_ms / 60_000 % 60,

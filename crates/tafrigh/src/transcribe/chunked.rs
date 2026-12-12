@@ -15,6 +15,7 @@ use crate::audio::{
 use crate::error::task_result;
 use crate::event::{Progress, TranscribeEvent};
 use crate::segment::{Merger, Segmenter, SpeechGroup, SpeechSpan};
+use crate::types::timestamp_millis;
 use crate::{Error, ErrorChain, Result, Segment, Word};
 
 /// What to do when a chunk still fails after the recognizer's own retries.
@@ -219,6 +220,80 @@ struct FileResults<'a> {
     segments: Vec<(usize, Segment)>,
 }
 impl FileResults<'_> {
+    async fn process(&mut self, mut rx: mpsc::Receiver<Produced>, limit: usize) -> Result<()> {
+        let recognizer = self.engine.recognizer.as_ref();
+        let fixed = recognizer.fixed_batch_size().unwrap_or(1).clamp(1, limit);
+        let mut group = Vec::new();
+        let mut inflight = FuturesUnordered::new();
+        let mut receiving = true;
+        loop {
+            while inflight.len() < limit {
+                let Some(again) = self.retries.pop_front() else {
+                    break;
+                };
+                inflight.push(recognize(recognizer, again));
+            }
+            // Keep comparison groups file-local and separate from individual retries.
+            let ready = inflight.len() < limit && (fixed == 1 || inflight.is_empty());
+            tokio::select! {
+                biased;
+                Some((request, result)) = inflight.next(), if !inflight.is_empty() => {
+                    self.record(&request, result)?;
+                }
+                message = rx.recv(), if receiving && ready => match message {
+                    Some(Produced::Chunk(request)) => {
+                        let meta = ChunkMeta::of(&request.chunk);
+                        self.progress.report(TranscribeEvent::ChunkQueued {
+                            index: meta.index,
+                            start: meta.start,
+                            end: meta.end,
+                        });
+                        self.tally.queued(&request);
+                        if fixed == 1 {
+                            inflight.push(recognize(recognizer, *request));
+                        } else {
+                            group.push(*request);
+                            if group.len() == fixed {
+                                self.process_group(&mut group).await?;
+                            }
+                        }
+                    }
+                    Some(Produced::Decoded(seconds)) => {
+                        self.progress.report(TranscribeEvent::Decoded { seconds });
+                    }
+                    Some(Produced::Segmented(chunks)) => {
+                        self.progress.report(TranscribeEvent::Segmented { chunks });
+                    }
+                    None => {
+                        receiving = false;
+                        if !group.is_empty() {
+                            self.process_group(&mut group).await?;
+                        }
+                    }
+                },
+                else => return Ok(()),
+            }
+        }
+    }
+
+    async fn process_group(&mut self, group: &mut Vec<Request>) -> Result<()> {
+        let chunks: Vec<_> = group.iter().map(|r| &r.chunk).collect();
+        let results = self.engine.recognizer.recognize_batch(&chunks).await;
+        if results.len() == group.len() {
+            for (request, result) in group.drain(..).zip(results) {
+                self.record(&request, result)?;
+            }
+        } else {
+            for request in group.drain(..) {
+                self.record(
+                    &request,
+                    Err("batch response count did not match requests".into()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn record(
         &mut self,
         request: &Request,
@@ -291,7 +366,7 @@ impl Transcriber for ChunkedTranscriber {
             .unwrap_or_else(|| self.recognizer.max_in_flight())
             .max(1);
         // Queued chunks hold audio; a short queue is enough to keep requests flowing.
-        let (tx, mut rx) = mpsc::channel(max_in_flight.min(64) + 8);
+        let (tx, rx) = mpsc::channel(max_in_flight.min(64) + 8);
         let producer = Producer {
             decoder: self.decoder.clone(),
             path: media.to_owned(),
@@ -305,15 +380,6 @@ impl Transcriber for ChunkedTranscriber {
         };
         let producer_task = tokio::task::spawn_blocking(move || producer.run());
 
-        let fixed = self
-            .recognizer
-            .fixed_batch_size()
-            .unwrap_or(1)
-            .clamp(1, max_in_flight);
-        let mut group = Vec::new();
-        let mut inflight = FuturesUnordered::new();
-
-        let mut receiving = true;
         let mut results = FileResults {
             engine: self,
             progress,
@@ -322,52 +388,8 @@ impl Transcriber for ChunkedTranscriber {
             retries: std::collections::VecDeque::new(),
             segments: Vec::new(),
         };
-        let outcome: Result<()> = 'processing: loop {
-            if group.len() == fixed || (!receiving && !group.is_empty()) {
-                inflight.push(recognize(
-                    self.recognizer.clone(),
-                    std::mem::take(&mut group),
-                ));
-            }
-            while inflight.len().saturating_mul(fixed) < max_in_flight {
-                let Some(again) = results.retries.pop_front() else {
-                    break;
-                };
-                inflight.push(recognize(self.recognizer.clone(), vec![again]));
-            }
-            tokio::select! {
-                biased;
-                Some(answers) = inflight.next(), if !inflight.is_empty() => {
-                    for (request, result) in answers {
-                        if let Err(err) = results.record(&request, result) {
-                            break 'processing Err(err);
-                        }
-                    }
-                }
-                message = rx.recv(), if receiving && inflight.len() < max_in_flight && (fixed == 1 || inflight.is_empty()) => match message {
-                    Some(Produced::Chunk(request)) => {
-                        let meta = ChunkMeta::of(&request.chunk);
-                        progress.report(TranscribeEvent::ChunkQueued {
-                            index: meta.index,
-                            start: meta.start,
-                            end: meta.end,
-                        });
-                        results.tally.queued(&request);
-                        group.push(*request);
-                    }
-                    Some(Produced::Decoded(seconds)) => {
-                        progress.report(TranscribeEvent::Decoded { seconds });
-                    }
-                    Some(Produced::Segmented(chunks)) => {
-                        progress.report(TranscribeEvent::Segmented { chunks });
-                    }
-                    None => receiving = false,
-                },
-                else => break Ok(()),
-            }
-        };
-        drop(rx);
-        drop(inflight);
+        // Drop the receiver and outstanding requests before joining a blocked producer.
+        let outcome = results.process(rx, max_in_flight).await;
         let FileResults {
             tally,
             mut segments,
@@ -501,22 +523,11 @@ enum RequestKind {
 }
 
 async fn recognize(
-    recognizer: Arc<dyn ChunkRecognizer>,
-    requests: Vec<Request>,
-) -> Vec<(Request, std::result::Result<Recognition, crate::BoxError>)> {
-    if requests.len() == 1 {
-        let result = recognizer.recognize(&requests[0].chunk).await;
-        return requests.into_iter().zip([result]).collect();
-    }
-    let chunks: Vec<_> = requests.iter().map(|r| &r.chunk).collect();
-    let results = recognizer.recognize_batch(&chunks).await;
-    if results.len() != requests.len() {
-        return requests
-            .into_iter()
-            .map(|r| (r, Err("batch response count did not match requests".into())))
-            .collect();
-    }
-    requests.into_iter().zip(results).collect()
+    recognizer: &dyn ChunkRecognizer,
+    request: Request,
+) -> (Request, Result<Recognition, crate::BoxError>) {
+    let result = recognizer.recognize(&request.chunk).await;
+    (request, result)
 }
 
 impl Request {
@@ -696,7 +707,7 @@ impl ChunkMeta {
         if utterances
             .iter()
             .flat_map(|(_, w)| w)
-            .any(|w| (w.start * 1000.).round() >= (w.end * 1000.).round())
+            .any(|w| timestamp_millis(w.start) >= timestamp_millis(w.end))
         {
             // Reserve space for words clipped to the same edge, including those in
             // different utterances. Never extend the recording to fit a subtitle.

@@ -140,7 +140,9 @@ fn serve(
         gpu.map(|device| device.index),
     )
     .map_err(native("mmproj"))?;
-    if !encoder.support_audio() || encoder.get_audio_sample_rate() != Some(16_000) {
+    if !encoder.support_audio()
+        || encoder.get_audio_sample_rate() != Some(tafrigh::audio::SAMPLE_RATE)
+    {
         return Err(AudarError::Config(
             "the mmproj file must have a 16 kHz audio encoder".into(),
         ));

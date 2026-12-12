@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+/// Subtitle timestamps, including the resolution used to detect collapsed words.
+pub(crate) fn timestamp_millis(seconds: f64) -> u64 {
+    (seconds.max(0.0) * 1000.0).round() as u64
+}
+
 /// A transcribed span of the source timeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {

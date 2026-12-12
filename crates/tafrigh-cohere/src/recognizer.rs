@@ -169,23 +169,26 @@ impl CohereRecognizer {
             tracing::info!("Cohere fixed batches, model SHA-256 {digest}");
         }
         let settings = config.clone();
-        let (session, threads) =
-            tokio::task::spawn_blocking(move || load_session(&settings, &path)).await??;
-        let model = session.model();
+        let LoadedSession {
+            session,
+            threads,
+            is_v2,
+            supports_words,
+            device,
+        } = tokio::task::spawn_blocking(move || load_session(&settings, &path)).await??;
         let word_timings = timestamps == TimestampKind::Word;
-        if word_timings
-            && !matches!(
-                model.capabilities()?.max_timestamp_kind,
-                TimestampKind::Word | TimestampKind::Token
-            )
-        {
+        if word_timings && !supports_words {
             return Err(CohereError::Config(
                 "this Cohere model does not support word timings".into(),
             ));
         }
-        let is_v2 = model.arch() == "cohere_v2";
-        let backend = model.backend();
-        let device_name = model.device()?.description;
+        let backend = session.model().backend();
+        let batch_size = if is_gpu(&device) {
+            config.batch_size
+        } else {
+            1
+        };
+        let device_name = device.description;
         let limits = session.limits()?;
         let limit_ms = limits.effective_max_audio_ms;
         let max_audio_duration = u64::try_from(limit_ms)
@@ -197,11 +200,6 @@ impl CohereRecognizer {
                     .saturating_sub(Duration::from_nanos(SAMPLE_NANOS))
                     .min(MAX_AUDIO_DURATION)
             });
-        let batch_size = if is_gpu(&model.device()?) {
-            config.batch_size
-        } else {
-            1
-        };
         tracing::debug!(
             backend,
             device = %device_name,
@@ -263,7 +261,15 @@ fn is_gpu(device: &transcribe_cpp::Device) -> bool {
     matches!(device.device_type, DeviceType::Gpu | DeviceType::Igpu)
 }
 
-fn load_session(config: &CohereConfig, path: &Path) -> Result<(Session, usize), CohereError> {
+struct LoadedSession {
+    session: Session,
+    threads: usize,
+    is_v2: bool,
+    supports_words: bool,
+    device: transcribe_cpp::Device,
+}
+
+fn load_session(config: &CohereConfig, path: &Path) -> Result<LoadedSession, CohereError> {
     // Validate the file before initializing native backends or allocating weights.
     if !std::fs::metadata(path)?.is_file() {
         return Err(CohereError::Config(
@@ -314,15 +320,17 @@ fn open_session(
     config: &CohereConfig,
     path: &Path,
     options: &ModelOptions,
-) -> Result<(Session, usize), CohereError> {
+) -> Result<LoadedSession, CohereError> {
     let model = Model::load_with(path, options)?;
-    // V1 loads as `cohere_asr`, Cohere Transcribe 2.0 as `cohere_v2`.
-    if !matches!(model.arch().as_str(), "cohere_asr" | "cohere_v2") {
-        return Err(CohereError::Config(format!(
-            "expected a Cohere GGUF model, found architecture {:?}",
-            model.arch()
-        )));
-    }
+    let is_v2 = match model.arch().as_str() {
+        "cohere_asr" => false,
+        "cohere_v2" => true,
+        arch => {
+            return Err(CohereError::Config(format!(
+                "expected a Cohere GGUF model, found architecture {arch:?}"
+            )));
+        }
+    };
     let capabilities = model.capabilities()?;
     if capabilities.native_sample_rate != SAMPLE_RATE as i32 {
         return Err(CohereError::Config(
@@ -339,9 +347,14 @@ fn open_session(
             config.language
         )));
     }
+    let supports_words = matches!(
+        capabilities.max_timestamp_kind,
+        TimestampKind::Word | TimestampKind::Token
+    );
+    let device = model.device()?;
     let threads = if config.threads == 0 {
         let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        automatic_threads(is_gpu(&model.device()?), available)
+        automatic_threads(is_gpu(&device), available)
     } else {
         config.threads
     };
@@ -349,7 +362,13 @@ fn open_session(
         n_threads: threads as i32,
         ..SessionOptions::default()
     })?;
-    Ok((session, threads))
+    Ok(LoadedSession {
+        session,
+        threads,
+        is_v2,
+        supports_words,
+        device,
+    })
 }
 
 /// Leave room for decoding and VAD on GPU. On CPU, preserve the native eight-thread ceiling
@@ -883,6 +902,18 @@ mod tests {
 
     #[tokio::test]
     async fn comparison_batches_end_at_file_boundaries_even_with_zero_wait() {
+        for (cap, batch) in [(None, 3), (Some(2), 2), (Some(1), 1)] {
+            let groups = comparison_groups(cap).await;
+            let mut expected = Vec::new();
+            for positive in [false, true] {
+                let chunks = (0..5).map(|i| (positive, i)).collect::<Vec<_>>();
+                expected.extend(chunks.chunks(batch).map(<[_]>::to_vec));
+            }
+            assert_eq!(groups, expected, "in-flight limit {cap:?}");
+        }
+    }
+
+    async fn comparison_groups(max_in_flight: Option<usize>) -> Vec<Vec<(bool, usize)>> {
         let (mut recognizer, _) = fake_recognizer();
         recognizer.batch_size = 3;
         let (queue, mut batches) = Batches::channel(true, 3, Duration::ZERO);
@@ -917,6 +948,7 @@ mod tests {
             recognizer,
             ChunkOptions {
                 max_chunk: window,
+                max_in_flight,
                 padding: None,
                 ..Default::default()
             },
@@ -934,15 +966,7 @@ mod tests {
         drop(engine);
         let mut groups = worker.await.unwrap();
         groups.sort();
-        assert_eq!(
-            groups,
-            vec![
-                vec![(false, 0), (false, 1), (false, 2)],
-                vec![(false, 3), (false, 4)],
-                vec![(true, 0), (true, 1), (true, 2)],
-                vec![(true, 3), (true, 4)]
-            ]
-        );
+        groups
     }
 
     #[tokio::test]
