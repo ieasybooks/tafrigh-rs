@@ -423,11 +423,17 @@ fn split_at_gap(segments: &mut Vec<(usize, Segment)>, gap: &ChunkMeta) {
         return;
     }
     let words = host.words.split_off(cut);
+    // A timed word may also carry standalone marks with no timestamp of their own.
+    let left_tokens = host
+        .words
+        .iter()
+        .map(|w| w.text.split_whitespace().count().max(1))
+        .sum();
     let split = host
         .text
         .match_indices(|ch: char| !ch.is_whitespace())
         .filter(|(i, _)| *i == 0 || host.text[..*i].ends_with(char::is_whitespace))
-        .nth(cut)
+        .nth(left_tokens)
         .map(|(i, _)| i)
         .or_else(|| host.text.rfind(&words[0].text));
     let text = if let Some(i) = split {
@@ -1088,6 +1094,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn recovered_words_keep_standalone_marks_with_their_timed_word() {
+        struct Gap;
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for Gap {
+            async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
+                if chunk.start > 0.0 {
+                    return Ok(Recognition::text("وسط"));
+                }
+                Ok(Recognition {
+                    utterances: vec![Utterance {
+                        text: "أ َ ب".into(),
+                        words: vec![word(0., 0.4, "أ َ"), word(2.5, 2.8, "ب")],
+                    }],
+                })
+            }
+        }
+        let segments = transcribe_gaps(Gap).await;
+        assert_eq!(
+            segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["أ َ", "وسط", "ب"]
+        );
+        assert_eq!(segments[0].text, segments[0].words[0].text);
+        assert_eq!(segments[2].text, segments[2].words[0].text);
     }
 
     #[test]
