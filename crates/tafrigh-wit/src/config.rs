@@ -136,7 +136,8 @@ impl WitConfig {
         })
     }
 
-    pub(crate) fn validate(&self) -> Result<(), WitError> {
+    /// Checks settings before starting any requests or allocating scheduler permits.
+    pub fn validate(&self) -> Result<(), WitError> {
         let fail = |message: &str| Err(WitError::Config(message.to_owned()));
         if self.tokens.is_empty() {
             return fail("at least one Wit client access token is required");
@@ -147,6 +148,14 @@ impl WitConfig {
         self.request_interval()?;
         if self.max_in_flight_per_token == 0 || self.max_attempts == 0 {
             return fail("in-flight requests and attempts must be at least 1");
+        }
+        if self
+            .tokens
+            .len()
+            .checked_mul(self.max_in_flight_per_token)
+            .is_none_or(|total| total > tokio::sync::Semaphore::MAX_PERMITS)
+        {
+            return fail("total concurrency exceeds the scheduler capacity");
         }
         if self.audio_limit().is_zero() {
             return fail("the maximum audio per request must be positive");
@@ -209,6 +218,15 @@ mod tests {
     fn repeated_tokens_share_one_budget() {
         let c = WitConfig::new(["token", "other", " token ", "other", ""]);
         assert_eq!(c.tokens, ["token", "other"]);
+    }
+
+    #[test]
+    fn excessive_concurrency_is_an_error() {
+        let mut config = WitConfig::new(["one", "two"]);
+        for limit in [usize::MAX, tokio::sync::Semaphore::MAX_PERMITS / 2 + 1] {
+            config.max_in_flight_per_token = limit;
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

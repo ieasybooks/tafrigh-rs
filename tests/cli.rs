@@ -1479,3 +1479,26 @@ fn local_v2_uses_batchable_windows_by_default() {
         );
     }
 }
+
+#[test]
+fn excessive_concurrency_reports_a_usage_error() {
+    let output = command()
+        .args([
+            "transcribe",
+            "recording.mp3",
+            "--transcriber",
+            "wit",
+            "-w",
+            "test",
+            "-l",
+            "en",
+            "--wit-audio",
+            "wav",
+            "--wit-concurrency",
+            &usize::MAX.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--wit-concurrency"));
+}

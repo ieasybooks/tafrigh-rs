@@ -804,6 +804,9 @@ impl cli::Wit {
             .max_audio
             .map(|seconds| duration("--wit-max-audio", seconds, Zero::Invalid))
             .transpose()?;
+        config
+            .validate()
+            .map_err(|e| ValidationError::field("--wit-concurrency").reason(e.to_string()))?;
         Ok(config)
     }
 }
