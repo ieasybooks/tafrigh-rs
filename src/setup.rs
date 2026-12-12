@@ -452,6 +452,14 @@ fn cohere(args: &Args, typed: &Typed, word_timings: bool) -> Result<AudioRun, Va
                 .reason("expected ar or en with --transcriber cohere")
         })?,
     };
+    if let ModelSource::Variant(variant) = model
+        && variant.is_tashkeel()
+        && language != Language::Arabic
+    {
+        return Err(ValidationError::field("--language")
+            .value(language.to_string())
+            .reason("NAMAA Tashkeel models only support Arabic (ar)"));
+    }
     if let Some(size) = models.cohere_batch_size
         && !(1..=MAX_BATCH_SIZE).contains(&size)
     {
@@ -968,8 +976,14 @@ mod tests {
     #[cfg(feature = "cohere")]
     #[test]
     fn cohere_aligns_only_for_requested_word_formats() {
-        for model in ["v2-q8_0", "v2-nano-q4_k_m"] {
+        for model in [
+            "v2-q8_0",
+            "v2-nano-q4_k_m",
+            "v2-tashkeel-bf16",
+            "v2-nano-tashkeel-bf16",
+        ] {
             let base = ["x.mp3", "--transcriber", "cohere", "--model", model];
+            assert_eq!(chunking(&base), (Duration::from_secs(29), true));
             for (flags, expected) in [
                 (vec![], false),
                 (vec!["-f", "all"], false),

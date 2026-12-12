@@ -8,7 +8,53 @@
  #include "weights.h"
  
  #include <algorithm>
-@@ -818,6 +819,7 @@
+@@ -516,6 +517,10 @@
+     return DumpLevel::None;
+ }
+ 
++bool is_tashkeel(const CohereV2Model & model) {
++    return model.variant == "cohere-speech-tashkeel-3" || model.variant == "cohere-speech-tashkeel-3-nano";
++}
++
+ transcribe_status make_run_config(CohereV2Session *             s,
+                                   CohereV2Model *               m,
+                                   const transcribe_run_params * params,
+@@ -566,6 +571,18 @@
+         rc.prompt.push_back(lang_id);
+     }
+ 
++    // NAMAA direct mode adds the tashkeel task token after the Arabic language hint.
++    if (is_tashkeel(*m)) {
++        if (rc.language != "ar") {
++            return TRANSCRIBE_ERR_UNSUPPORTED_LANGUAGE;
++        }
++        constexpr int32_t task_id = 223;
++        if (m->text.token(task_id) != "<|spltoken2|>") {
++            return TRANSCRIBE_ERR_GGUF;
++        }
++        rc.prompt.push_back(task_id);
++    }
++
+     // AUTO resolves to the finest supported kind (WORD).
+     const transcribe_timestamp_kind req = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_AUTO;
+     rc.ts_kind =
+@@ -649,6 +666,7 @@
+ // ---------------------------------------------------------------------------
+ 
+ struct Encoded {
++    size_t             n_samples   = 0;
+     int                n_mel_valid = 0;  // L
+     int                T_full      = 0;
+     int                T_valid     = 0;
+@@ -689,6 +707,7 @@
+         return st;
+     }
+     out.mel_us      = ggml_time_us() - t_mel0;
++    out.n_samples   = n_samples;
+     out.n_mel_valid = static_cast<int>(n_samples / static_cast<size_t>(hp.fe_hop_length));
+     if (n_mels != hp.n_mels || T_mel != out.n_mel_valid + 1) {
+         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: unexpected mel shape [%d, %d] for %zu samples", kTag, n_mels, T_mel,
+@@ -818,6 +837,7 @@
      std::vector<int32_t> generated;  // without eos
      bool                 eos       = false;
      bool                 truncated = false;
@@ -16,7 +62,7 @@
  };
  
  struct DecodeRequest {
-@@ -849,9 +851,10 @@
+@@ -849,9 +869,10 @@
  // (truncated). Polls cancellation between steps; on abort returns
  // TRANSCRIBE_ERR_ABORTED with the tokens generated so far in `outs`.
  //
@@ -30,21 +76,39 @@
  transcribe_status decode_streams(CohereV2Session *                    s,
                                   CohereV2Model *                      m,
                                   const std::vector<const Encoded *> & encs,
-@@ -1058,8 +1061,13 @@
+@@ -865,6 +886,16 @@
+     const bool                   single = (B == 1);
+     outs.assign(B, StreamOut{});
+ 
++    // NAMAA budgets 30 new tokens/s (up to 35 s) plus 16 per utterance.
++    // Keep the shared KV allocation but stop each batch member independently.
++    std::vector<int> caps(B, req.cap);
++    if (is_tashkeel(*m)) {
++        for (int b = 0; b < B; ++b) {
++            const size_t samples = std::min<size_t>(encs[b]->n_samples, 35 * 16000);
++            caps[b] = std::min(req.cap, P + 16 + static_cast<int>(30 * samples / 16000));
++        }
++    }
++
+     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
+         return st;
+     }
+@@ -1058,8 +1089,13 @@
                  continue;
              }
              outs[b].generated.push_back(am[i]);
+-            if (cur_len >= req.cap) {
 +            if (transcribe::stop_on_repetition(outs[b].generated, kTag)) {
 +                outs[b].repeating = true;
 +                continue;
 +            }
-             if (cur_len >= req.cap) {
++            if (cur_len >= caps[b]) {
                  outs[b].truncated = true;
 +                transcribe::trim_repetition_at_budget_stop(outs[b].generated, kTag);
                  continue;
              }
              still.push_back(b);
-@@ -1106,6 +1114,7 @@
+@@ -1106,13 +1142,14 @@
      std::string              align_error;
      int                      n_mel_valid = 0;
      bool                     truncated   = false;
@@ -52,7 +116,15 @@
  };
  
  void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, bool dump, PieceResult & pr) {
-@@ -1303,6 +1312,7 @@
+     const HParams &      hp = m->hparams;
+     std::vector<CtcWord> words;
+     bool                 label_error = false;
+-    m->text.map_to_ctc_labels(pr.text, rc.language, words, label_error);
++    m->text.map_to_ctc_labels(pr.text, rc.language, words, label_error, is_tashkeel(*m));
+     AlignParams ap;
+     ap.subsampling_factor  = hp.ts_sub_factor;
+     ap.window_frames       = hp.ts_window_frames;
+@@ -1303,6 +1340,7 @@
          if (!outs.empty()) {
              pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
              pr.truncated = outs[0].truncated;
@@ -60,7 +132,7 @@
          }
          if (st == TRANSCRIBE_OK && rc.want_words()) {
              align_piece(m, rc, enc, !long_form && dump >= DumpLevel::Light, pr);
-@@ -1328,6 +1338,9 @@
+@@ -1328,6 +1366,9 @@
          return err;
      }
      for (const auto & p : pieces) {
@@ -70,7 +142,7 @@
          if (p.truncated) {
              s->was_truncated = true;
              log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-@@ -1485,6 +1498,7 @@
+@@ -1485,6 +1526,7 @@
              pr.n_mel_valid = encs[b].n_mel_valid;
              pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
              pr.truncated   = outs[i].truncated;
@@ -78,7 +150,7 @@
              if (st == TRANSCRIBE_OK && rc.want_words()) {
                  align_piece(m, rc, encs[b], false, pr);
              }
-@@ -1500,6 +1514,9 @@
+@@ -1500,6 +1542,9 @@
              } else if (st != TRANSCRIBE_OK) {
                  rs.status     = st;
                  rs.has_result = false;
@@ -88,7 +160,7 @@
              } else if (pieces[0].truncated) {
                  rs.status = TRANSCRIBE_ERR_OUTPUT_TRUNCATED;
                  any_trunc = true;
-@@ -1540,7 +1557,7 @@
+@@ -1540,7 +1585,7 @@
          s->was_truncated         = false;
          s->stopped_on_repetition = false;
          const auto st = transcribe_one(s, m, pcm[b], static_cast<size_t>(n_samples[b]), rc, /*allow_dumps=*/false);

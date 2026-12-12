@@ -122,7 +122,7 @@ pub struct Args {
     /// YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists.
     /// Prefers manual captions, then original automatic captions; never translates.
     /// Wit: language of the apps; detected from the tokens when omitted.
-    /// Cohere: ar (the default; also handles Arabic-English code-switching) or en.
+    /// Cohere: ar (the default, including Arabic-English code-switching) or en. NAMAA supports ar only.
     /// Audar and TinyASR: ar (Arabic, the only supported language).
     #[usage(short = 'l', long, value_name = "LANG")]
     pub language: Option<String>,
@@ -427,7 +427,8 @@ pub enum WitEndpoint {
 pub struct Models {
     /// Model variant or local .gguf decoder file. Cohere V1 accepts bf16, f16, q8_0 (default),
     /// q6_k, q5_k_m or q4_k_m. Prefix the same names with v2- for Cohere Transcribe 2.0
-    /// or v2-nano- for 2.0 Nano, e.g. v2-nano-q4_k_m. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
+    /// or v2-nano- for 2.0 Nano, e.g. v2-nano-q4_k_m. For Arabic with diacritics, use NAMAA
+    /// v2-tashkeel-bf16 or v2-nano-tashkeel-bf16. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
     /// flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
     #[usage(long, value_name = "VARIANT|FILE", value_hint = usage_rs::ValueHint::FilePath)]
     pub model: Option<String>,

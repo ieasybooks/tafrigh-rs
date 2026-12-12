@@ -1,0 +1,12 @@
+--- a/src/arch/cohere_v2/text.h
++++ b/src/arch/cohere_v2/text.h
+@@ -67,7 +67,8 @@
+     void map_to_ctc_labels(const std::string &    text,
+                            const std::string &    language,
+                            std::vector<CtcWord> & words,
+-                           bool &                 label_error) const;
++                           bool &                 label_error,
++                           bool                   strip_tashkeel = false) const;
+ 
+     bool is_special(int32_t id) const;
+ 

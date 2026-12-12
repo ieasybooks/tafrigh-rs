@@ -172,6 +172,26 @@ async fn cached(path: &Path, size: u64) -> Result<bool, ModelDownloadError> {
     }
 }
 
+/// Lock a model cache entry for download or local conversion. Returns `None` if a
+/// file of the expected size is already cached, including after waiting for another
+/// writer. Keep the returned file open until the new file is atomically published.
+pub async fn cache_lock(
+    directory: &Path,
+    filename: &str,
+    size: u64,
+) -> Result<Option<std::fs::File>, ModelDownloadError> {
+    let destination = directory.join(filename);
+    if cached(&destination, size).await? {
+        return Ok(None);
+    }
+    tokio::fs::create_dir_all(directory).await?;
+    let guard = lock(&directory.join(format!("{filename}.lock"))).await?;
+    if cached(&destination, size).await? {
+        return Ok(None);
+    }
+    Ok(Some(guard))
+}
+
 /// Downloads a pinned file, checking its length and SHA-256 before publishing it.
 ///
 /// Existing files with the expected length are reused without hashing. Concurrent callers
@@ -184,15 +204,9 @@ pub async fn download(
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
 ) -> Result<PathBuf, ModelDownloadError> {
     let destination = directory.join(metadata.filename);
-    if cached(&destination, metadata.size).await? {
+    let Some(_lock) = cache_lock(directory, metadata.filename, metadata.size).await? else {
         return Ok(destination);
-    }
-    tokio::fs::create_dir_all(directory).await?;
-    let _lock = lock(&directory.join(format!("{}.lock", metadata.filename))).await?;
-    // Another process may have completed the download while this one waited.
-    if cached(&destination, metadata.size).await? {
-        return Ok(destination);
-    }
+    };
     let part = directory.join(format!("{}.part", metadata.filename));
     let result = download_part(&part, metadata, base_url, progress).await;
     if let Err(error) = result {
