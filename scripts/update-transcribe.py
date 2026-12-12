@@ -112,6 +112,7 @@ def copied_bindings(safe, raw):
     for path in sorted((raw / "bindings/rust/sys/src").rglob("*")):
         if path.is_file():
             files["src/sys/" + path.relative_to(raw / "bindings/rust/sys/src").as_posix()] = path.read_text(encoding="utf-8")
+    files["src/sys/lib.rs"] = files["src/sys/lib.rs"].replace("[`transcribe_sys`]", "`transcribe_sys`")
     files["src/sys/lib.rs"] = replace_once(
         files["src/sys/lib.rs"], 'assert_eq!(version, env!("CARGO_PKG_VERSION"));',
         'assert_eq!(version, crate::compiled_version());', "native-version smoke test",
