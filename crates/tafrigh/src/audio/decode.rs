@@ -67,7 +67,14 @@ impl Decoder {
     /// Fails with [`Error::ToolUnavailable`] when `ffmpeg` cannot be started.
     pub fn open(&self, path: &Path) -> Result<PcmReader> {
         let mut child = Command::new(&self.ffmpeg)
-            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-xerror",
+                "-i",
+            ])
             .arg(path)
             .args(["-vn", "-sn", "-dn", "-ac", "1", "-ar"])
             .arg(SAMPLE_RATE.to_string())
@@ -81,9 +88,21 @@ impl Decoder {
         let stdout = child.stdout.take().expect("stdout is piped");
         let mut stderr = child.stderr.take().expect("stderr is piped");
         let stderr = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            const TAIL: usize = 8192;
+            let mut tail = Vec::with_capacity(2 * TAIL);
+            let mut block = [0; TAIL];
+            loop {
+                match stderr.read(&mut block) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        tail.extend_from_slice(&block[..n]);
+                        tail.drain(..tail.len().saturating_sub(TAIL));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&tail).into_owned()
         });
 
         Ok(PcmReader {
@@ -226,6 +245,32 @@ mod tests {
                 ..
             }) => Some(source.kind()),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn damaged_pcm_does_not_succeed_with_a_partial_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bad.wav");
+        let mut wav = crate::audio::AudioChunk {
+            index: 0,
+            start: 0.,
+            end: 3.,
+            lead_in: 0.,
+            samples: vec![0; 48000],
+        }
+        .wav_bytes();
+        wav.truncate(32045);
+        std::fs::write(&file, wav).unwrap();
+        let mut reader = Decoder::default().open(&file).unwrap();
+        let mut samples = Vec::new();
+        loop {
+            match reader.read(&mut samples, 4096) {
+                Ok(0) => panic!("decoder accepted a damaged recording"),
+                Err(Error::Decode { .. }) => break,
+                Err(error) => panic!("{error}"),
+                Ok(_) => {}
+            }
         }
     }
 
