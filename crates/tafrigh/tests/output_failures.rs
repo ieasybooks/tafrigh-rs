@@ -48,6 +48,49 @@ fn assert_text(path: &Path, text: &str) {
     );
 }
 
+#[test]
+fn duplicate_formats_preserve_the_requested_output_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let writer = OutputWriter::new().formats([BuiltinFormat::Txt, BuiltinFormat::Txt]);
+    let written = writer
+        .write(dir, "talk", &[Segment::new(0.0, 1.0, "text")])
+        .unwrap();
+    assert_eq!(written.files, [dir.join("talk.txt"), dir.join("talk.txt")]);
+    assert_text(&dir.join("talk.txt"), "text");
+    assert!(writer.exists(dir, "talk"));
+}
+
+#[tokio::test]
+async fn duplicate_formats_allow_resume_with_other_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let input = media(root, "talk.mp3", "two words");
+    let transcriber = Arc::new(RecordingTranscriber::default());
+    let writer = OutputWriter::new()
+        .formats([BuiltinFormat::Txt, BuiltinFormat::Txt, BuiltinFormat::Srt])
+        .keep_uncompacted(true);
+    let pipeline = Tafrigh::builder(transcriber.clone())
+        .output(writer.clone())
+        .output_mode(OutputMode::SideBySide)
+        .skip_existing(true)
+        .build();
+    let run = || pipeline.run([Input::Path(input.clone())], &NoProgress);
+    let first = run().await.unwrap();
+    assert!(
+        matches!(first.items[0].status, ItemStatus::Transcribed { .. }),
+        "{first:?}"
+    );
+    assert!(writer.exists(root, "talk"));
+    assert_text(&root.join("talk.txt"), "two words");
+    assert!(root.join("talk.srt").is_file());
+    assert!(matches!(
+        run().await.unwrap().items[0].status,
+        ItemStatus::Skipped
+    ));
+    assert_eq!(transcriber.0.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn long_media_names_are_written_and_skipped_on_retry() {
     for (character, count, bytes) in [
