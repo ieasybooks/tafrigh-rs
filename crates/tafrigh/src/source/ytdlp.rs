@@ -52,11 +52,32 @@ async fn audio_hash(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 fn publish_download(source: &Path, target: &Path) -> Result<PathBuf> {
+    publish_with(source, target, |from, to| {
+        // Prefer a no-replace move. The staging directory owns cleanup on failure.
+        let mut file = tempfile::TempPath::try_from_path(from)?;
+        file.disable_cleanup(true);
+        file.persist_noclobber(to).map_err(|e| e.error)
+    })
+}
+
+fn publish_with(
+    source: &Path,
+    target: &Path,
+    publish: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
     let error = |e| Error::io(format!("saving {}", target.display()), e);
     std::fs::create_dir_all(target.parent().expect("download directory")).map_err(error)?;
     let mut path = target.to_owned();
     for suffix in 2.. {
-        match std::fs::hard_link(source, &path) {
+        let result = publish(source, &path).or_else(|e| match e.kind() {
+            // Some filesystems reject both no-replace moves and hard links.
+            // Linux can report EPERM for a filesystem without link support.
+            std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::CrossesDevices => copy_new(std::fs::File::open(source)?, &path),
+            _ => Err(e),
+        });
+        match result {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let mut stem = target.file_stem().unwrap_or_default().to_owned();
@@ -71,6 +92,16 @@ fn publish_download(source: &Path, target: &Path) -> Result<PathBuf> {
         }
     }
     unreachable!()
+}
+
+fn copy_new(mut source: impl std::io::Read, path: &Path) -> std::io::Result<()> {
+    let mut output = std::fs::File::create_new(path)?;
+    let result = std::io::copy(&mut source, &mut output).and_then(|_| output.sync_all());
+    if result.is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 /// Resolves and downloads URLs with the `yt-dlp` executable.
@@ -310,7 +341,15 @@ impl YtDlp {
             // Explicit yt-dlp output templates own their own placement and caching.
             return Ok(path);
         };
-        let destination = publish_download(&path, &self.download_dir.join(relative))?;
+        let target = self.download_dir.join(relative);
+        let destination = crate::error::task_result(
+            tokio::task::spawn_blocking(move || {
+                // Keep the staged source alive even if the caller cancels a large copy.
+                let _staging = staging;
+                publish_download(&path, &target)
+            })
+            .await,
+        )?;
         cache.record(&destination).await;
         Ok(destination)
     }
@@ -527,6 +566,54 @@ ERROR: [youtube] b: Video unavailable
             matches!(resolved, Error::ToolUnavailable { .. }),
             "{resolved:?}"
         );
+    }
+
+    #[test]
+    fn publish_without_links_preserves_existing_files() {
+        for kind in [
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("staged.wav");
+            let target = dir.path().join("talk.wav");
+            let occupied = dir.path().join("talk-2.wav");
+            std::fs::write(&source, b"fresh").unwrap();
+            std::fs::write(&target, b"original").unwrap();
+            std::fs::write(&occupied, b"another").unwrap();
+
+            let published = publish_with(&source, &target, |_, _| Err(kind.into())).unwrap();
+
+            assert_eq!(published, dir.path().join("talk-3.wav"));
+            assert_eq!(std::fs::read(published).unwrap(), b"fresh");
+            assert_eq!(std::fs::read(target).unwrap(), b"original");
+            assert_eq!(std::fs::read(occupied).unwrap(), b"another");
+        }
+    }
+
+    #[test]
+    fn failed_download_copy_removes_only_its_own_partial_file() {
+        use std::io::{ErrorKind, Read};
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(ErrorKind::UnexpectedEof.into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("talk.wav");
+        let err = copy_new(b"partial".as_slice().chain(Broken), &path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"existing").unwrap();
+        assert_eq!(
+            copy_new(Broken, &path).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
     }
 
     #[tokio::test]

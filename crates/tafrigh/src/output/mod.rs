@@ -7,6 +7,7 @@ mod sample;
 
 use crate::files::{stage, write_atomic};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -114,7 +115,8 @@ impl OutputWriter {
             .map_err(|err| Error::io(format!("creating {}", dir.display()), err))?;
         let compacted = compact(segments, self.min_words);
         let targets: Vec<_> = self.targets(dir, id).collect();
-        let markers: Vec<_> = targets
+        // Preserve the requested writes, but create and remove each marker only once.
+        let markers: BTreeSet<_> = targets
             .iter()
             .map(|(path, _, _)| incomplete(path))
             .collect();
