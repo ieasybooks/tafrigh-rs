@@ -131,14 +131,28 @@ impl SegmentationSession for FixedWindowsSession {
     }
 }
 
+/// Audio for one request, including the individual speech spans for finding missed words.
+pub(crate) struct SpeechGroup {
+    pub span: SpeechSpan,
+    pub parts: Vec<SpeechSpan>,
+}
+
+impl SpeechGroup {
+    pub fn single(span: SpeechSpan) -> Self {
+        Self {
+            span,
+            parts: vec![span],
+        }
+    }
+}
+
 /// Greedily merges consecutive spans while the merged interval stays within `max_len` samples.
 ///
 /// Merging reduces the number of recognizer requests and gives each request more context, at
 /// the cost of coarser segments. Silence between merged spans is kept.
-#[derive(Debug, Clone)]
 pub(crate) struct Merger {
     max_len: usize,
-    current: Option<SpeechSpan>,
+    current: Option<SpeechGroup>,
 }
 
 impl Merger {
@@ -151,24 +165,31 @@ impl Merger {
     }
 
     /// Adds the next span; returns a merged span once it can no longer grow.
-    pub fn push(&mut self, span: SpeechSpan) -> Option<SpeechSpan> {
+    pub fn push(&mut self, span: SpeechSpan) -> Option<SpeechGroup> {
         match &mut self.current {
-            Some(current) if span.end.saturating_sub(current.start) <= self.max_len => {
-                current.end = span.end;
+            Some(current) if span.end.saturating_sub(current.span.start) <= self.max_len => {
+                current.span.end = span.end;
+                current.parts.push(span);
                 None
             }
-            slot => slot.replace(span),
+            slot => slot.replace(SpeechGroup::single(span)),
         }
     }
 
+    /// Once even a single sample of future speech would be too far away, release the group.
+    pub fn advance(&mut self, next: usize) -> Option<SpeechGroup> {
+        self.current
+            .take_if(|group| next.saturating_sub(group.span.start) >= self.max_len)
+    }
+
     /// Returns the span still being grown, if any.
-    pub fn finish(&mut self) -> Option<SpeechSpan> {
+    pub fn finish(&mut self) -> Option<SpeechGroup> {
         self.current.take()
     }
 
     /// Start of the span still being grown; its audio must be kept.
     pub fn retain_from(&self) -> Option<usize> {
-        self.current.map(|span| span.start)
+        self.current.as_ref().map(|group| group.span.start)
     }
 }
 
@@ -191,9 +212,9 @@ mod tests {
             span(130, 150),
             span(300, 320),
         ] {
-            out.extend(merger.push(s));
+            out.extend(merger.push(s).map(|group| group.span));
         }
-        out.extend(merger.finish());
+        out.extend(merger.finish().map(|group| group.span));
         assert_eq!(out, vec![span(0, 90), span(95, 150), span(300, 320)]);
     }
 

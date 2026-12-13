@@ -5,3 +5,5 @@
 SHA-256: `14ce25757caa30e7e39a8ec75cb05fdc7838e92ad0c6619e9c0697515779adaa`.
 
 Ordinary tests do not load a model. Set `TAFRIGH_TEST_COHERE_MODEL=/path/to/model.gguf` to enable the integration test. It checks Arabic output, concurrent result delivery, empty word timings and the recognizer's 31-second input limit without pinning exact text across quantizations or devices.
+
+Set `TAFRIGH_TEST_COHERE_V2_MODEL=/path/to/v2.gguf` to test native word alignment with a V2 or V2 Nano file. The test checks that words cover the transcript in order and stay within the audio. Run the tests with `cargo test -p tafrigh-cohere --test real_model`. Add `--features cuda` to require an NVIDIA GPU.

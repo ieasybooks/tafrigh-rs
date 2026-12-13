@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 
 from fetch import download
+from managed import replace_pin, update_files
 
 REPOSITORY = "dkaraush/tinyasr"
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,31 +56,22 @@ def main():
     metadata.update(commit=args.commit, version=version.group(1),
                     files={path: hashlib.sha256(data).hexdigest() for path, data in files.items()})
     files["upstream.json"] = (json.dumps(metadata, indent=2) + "\n").encode()
-    files = {CRATE / path: data for path, data in files.items()}
+    files = {(CRATE / path).relative_to(ROOT): data for path, data in files.items()}
     pins = MODEL_PINS.read_text(encoding="utf-8")
-    pins = re.sub(r'(pub const MODEL_REVISION: &str = ")[0-9a-f]{40}(";)', rf"\g<1>{args.commit}\g<2>", pins)
+    pins = replace_pin(r'(pub const MODEL_REVISION: &str = ")[0-9a-f]{40}(";)', rf"\g<1>{args.commit}\g<2>", pins, "MODEL_REVISION")
     for name in MODELS:
         data = download(f"{raw}/models/{name}")
         gzip.decompress(data)  # fails on a damaged archive
         pattern = rf'(filename: "{re.escape(name)}",\s*sha256: ")[0-9a-f]{{64}}(",\s*size: )[0-9_]+'
-        pins, count = re.subn(pattern, rf"\g<1>{hashlib.sha256(data).hexdigest()}\g<2>{len(data):_}", pins)
-        if count != 1:
-            raise ValueError(f"no pin for {name} in {MODEL_PINS}")
-    files[MODEL_PINS] = pins.encode()
-    removed = set((CRATE / "src").glob("*.rs")) - files.keys()
-    changed = [path for path, data in files.items() if not path.exists() or path.read_bytes() != data]
-    for path in sorted(set(changed) | removed):
-        print(path.relative_to(ROOT))
+        pins = replace_pin(pattern, rf"\g<1>{hashlib.sha256(data).hexdigest()}\g<2>{len(data):_}", pins, name)
+    files[MODEL_PINS.relative_to(ROOT)] = pins.encode()
+    removed = {path.relative_to(ROOT) for path in (CRATE / "src").glob("*.rs")} - files.keys()
+    update_files(ROOT, files, removed, args.check, "the copied source or model pins differ")
     if args.check:
-        if changed or removed:
-            raise SystemExit("the copied source or model pins differ; no files changed")
         print("Verified the copied source and model pins.")
-        return
-    for path in removed:
-        path.unlink()
-    for path in changed:
-        path.write_bytes(files[path])
-    print(f"Copied TinyASR {args.commit}; review the diff, then run the documented checks.")
+    else:
+        print(f"Copied TinyASR {args.commit}; review the diff, then run the documented checks.")
+
 
 if __name__ == "__main__":
     try:

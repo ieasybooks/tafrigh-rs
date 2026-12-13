@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use tafrigh::source::Input;
-use tafrigh::{ChunkRecognizer, ChunkedTranscriber, Event, Tafrigh};
+use tafrigh::{ChunkedTranscriber, Event, Tafrigh};
 #[cfg(feature = "audar")]
 use tafrigh_audar::AudarRecognizer;
 #[cfg(feature = "cohere")]
@@ -79,18 +79,14 @@ fn transcribe(run: Run) -> ExitCode {
     })
 }
 
-async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
+async fn start(run: Run, ui: &Arc<Ui>) -> anyhow::Result<ExitCode> {
     let ytdlp = run.inputs.iter().any(Input::is_url).then_some(&run.ytdlp);
     let builder = match run.backend {
         Backend::Audio(audio_run) => {
-            let AudioRun { audio, recognizer } = *audio_run;
             // Before any model download, so a missing program fails fast.
-            setup::check_tools(Some(&audio.decoder), ytdlp).await?;
-            let segmenter = audio.segmenter.build()?;
-            let recognizer = load(recognizer, ui).await?;
-            let transcriber = ChunkedTranscriber::new(segmenter, recognizer, audio.chunks)?
-                .with_decoder(audio.decoder);
-            Tafrigh::builder(transcriber)
+            setup::check_tools(Some(&audio_run.audio.decoder), ytdlp).await?;
+            let ui = ui.clone();
+            Tafrigh::lazy(async move { load(*audio_run, &ui).await })
         }
         Backend::Youtube(captions) => {
             setup::check_tools(None, Some(&run.ytdlp)).await?;
@@ -123,7 +119,8 @@ async fn start(run: Run, ui: &Ui) -> anyhow::Result<ExitCode> {
     not(any(feature = "cohere", feature = "audar", feature = "tinyasr")),
     expect(unused_variables, reason = "only local models show download progress")
 )]
-async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRecognizer>> {
+async fn load(run: AudioRun, ui: &Ui) -> anyhow::Result<ChunkedTranscriber> {
+    let AudioRun { audio, recognizer } = run;
     Ok(match recognizer {
         Recognizer::Wit(config) => {
             let tokens = config.tokens.len();
@@ -140,15 +137,27 @@ async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRe
                 "Wit.ai: {tokens} token(s), language {}",
                 recognizer.language()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
         #[cfg(feature = "cohere")]
-        Recognizer::Cohere(config) => {
+        Recognizer::Cohere {
+            config,
+            word_timings,
+        } => {
             let model = config.model.clone();
-            let recognizer = download(ui, format!("Cohere Transcribe {model}"), async |progress| {
-                CohereRecognizer::load_with_progress(config, progress).await
-            })
+            let recognizer = download(
+                ui,
+                format!("Cohere Transcribe {model}"),
+                |progress| async move {
+                    if word_timings {
+                        CohereRecognizer::load_with_word_timings(config, progress).await
+                    } else {
+                        CohereRecognizer::load_with_progress(config, progress).await
+                    }
+                },
+            )
             .await?;
+            let audio = audio.for_cohere(recognizer.is_v2());
             tracing::info!(
                 "Cohere Transcribe {model} on {} ({}), max batch {}, native inference threads {}",
                 recognizer.backend(),
@@ -156,12 +165,12 @@ async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRe
                 recognizer.batch_size(),
                 recognizer.threads()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
         #[cfg(feature = "audar")]
         Recognizer::Audar(config) => {
             let model = config.model.clone();
-            let recognizer = download(ui, format!("Audar-ASR V1 {model}"), async |progress| {
+            let recognizer = download(ui, format!("Audar-ASR V1 {model}"), |progress| async move {
                 AudarRecognizer::load_with_progress(config, progress).await
             })
             .await?;
@@ -171,11 +180,11 @@ async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRe
                 recognizer.device_name(),
                 recognizer.threads()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
         #[cfg(feature = "tinyasr")]
         Recognizer::Tinyasr(config) => {
-            let recognizer = download(ui, "TinyASR Arabic".into(), async |progress| {
+            let recognizer = download(ui, "TinyASR Arabic".into(), |progress| async move {
                 TinyAsrRecognizer::load_with_progress(config, progress).await
             })
             .await?;
@@ -183,20 +192,24 @@ async fn load(recognizer: Recognizer, ui: &Ui) -> anyhow::Result<Arc<dyn ChunkRe
                 "TinyASR Arabic on the CPU, {} chunks at once",
                 recognizer.threads()
             );
-            Arc::new(recognizer)
+            audio.transcriber(recognizer)?
         }
     })
 }
 
 /// Loads a local model as `what`, downloading it first if needed, with a progress bar.
 #[cfg(any(feature = "cohere", feature = "audar", feature = "tinyasr"))]
-async fn download<R, E: Into<anyhow::Error>>(
+async fn download<R, E: Into<anyhow::Error>, F: Future<Output = Result<R, E>> + Send>(
     ui: &Ui,
     what: String,
-    load: impl AsyncFnOnce(&(dyn Fn(tafrigh::models::DownloadProgress) + Send + Sync)) -> Result<R, E>,
+    load: impl FnOnce(Box<dyn Fn(tafrigh::models::DownloadProgress) + Send + Sync>) -> F,
 ) -> anyhow::Result<R> {
-    let bar = ui.download(what.clone());
-    let loaded = load(&|progress| bar.update(progress.downloaded, progress.total)).await;
+    let bar = Arc::new(ui.download(what.clone()));
+    let updates = bar.clone();
+    let loaded = load(Box::new(move |progress| {
+        updates.update(progress.downloaded, progress.total);
+    }))
+    .await;
     bar.finish();
     loaded
         .map_err(Into::into)

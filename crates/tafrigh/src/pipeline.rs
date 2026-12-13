@@ -2,16 +2,18 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use futures::StreamExt;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::FuturesOrdered;
+use futures::{FutureExt, StreamExt};
 use tokio::sync::{Notify, Semaphore};
 
 use crate::error::task_result;
 use crate::event::{Event, ItemInfo, Progress, TranscribeEvent};
 use crate::output::{
-    Layout, OutputMode, OutputWriter, SampleReservoir, SampleRow, Target, unique_name, write_sample,
+    Layout, OutputMode, OutputWriter, SampleReservoir, SampleRow, Target, unique_name,
 };
 use crate::source::{Input, Media, MediaItem, YtDlp, discover_local};
 use crate::{CaptionProvider, Error, Result, Segment, Transcriber};
@@ -58,16 +60,21 @@ pub struct TafrighBuilder {
     sample: usize,
 }
 
+type PendingBackend = Shared<
+    BoxFuture<'static, Result<Arc<dyn Transcriber>, Arc<dyn std::error::Error + Send + Sync>>>,
+>;
+
 /// A run has exactly one backend. Caption runs never construct or invoke an audio transcriber.
 enum Backend {
     Media(Arc<dyn Transcriber>),
+    Pending(PendingBackend),
     Captions(Arc<dyn CaptionProvider>),
 }
 
 impl std::fmt::Debug for Backend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Media(_) => "Media",
+            Self::Media(_) | Self::Pending(_) => "Media",
             Self::Captions(_) => "Captions",
         })
     }
@@ -191,6 +198,24 @@ pub struct ItemReport {
     pub status: ItemStatus,
 }
 
+impl ItemReport {
+    fn announce(&self, events: &dyn Progress<Event>) {
+        let item = self.item.clone();
+        events.report(match &self.status {
+            ItemStatus::Skipped => Event::ItemSkipped { item },
+            ItemStatus::Failed(error) => Event::ItemFailed {
+                item,
+                error: error.clone(),
+            },
+            ItemStatus::Transcribed { segments, outputs } => Event::ItemFinished {
+                item,
+                segments: *segments,
+                outputs: outputs.clone(),
+            },
+        });
+    }
+}
+
 /// What happened to an item.
 #[derive(Debug, Clone)]
 pub enum ItemStatus {
@@ -211,6 +236,23 @@ impl Tafrigh {
     /// Starts configuring a run with `transcriber` (which may be an `Arc<dyn Transcriber>`).
     pub fn builder(transcriber: impl Transcriber + 'static) -> TafrighBuilder {
         Self::with_backend(Backend::Media(Arc::new(transcriber)))
+    }
+
+    /// Defers transcriber setup until the first item with missing outputs is ready.
+    /// All items share the result, including across concurrent calls to [`Self::run`].
+    pub fn lazy<T, E>(load: impl Future<Output = Result<T, E>> + Send + 'static) -> TafrighBuilder
+    where
+        T: Transcriber + 'static,
+        E: Into<crate::BoxError>,
+    {
+        let pending: PendingBackend = async move {
+            load.await
+                .map(|transcriber| Arc::new(transcriber) as Arc<dyn Transcriber>)
+                .map_err(|error| Arc::from(error.into()))
+        }
+        .boxed()
+        .shared();
+        Self::with_backend(Backend::Pending(pending))
     }
 
     /// Configures a run that retrieves existing captions from URLs through `provider`.
@@ -262,7 +304,7 @@ impl Tafrigh {
     /// The next item starts transcribing once the current one has sent all of its audio, so its
     /// requests use the capacity the current one no longer needs while that one waits for its
     /// last answers. At most two items transcribe at once. Their progress events interleave, but
-    /// transcripts are written, and finished, failed and skipped items reported, in input order.
+    /// transcripts are saved on completion. Final events and reports remain in input order.
     ///
     /// Input and item failures are reported, not returned. The error case is reserved for
     /// problems with the run itself, such as [`Error::ToolUnavailable`]: a missing `ffmpeg` or
@@ -283,28 +325,36 @@ impl Tafrigh {
         let turns: Vec<Turn> = std::iter::repeat_with(Turn::default)
             .take(queue.len())
             .collect();
-        // Every item waits for its own turn; results come back in input order.
+        let samples = Mutex::new(SampleReservoir::new(self.sample));
         let mut items: FuturesOrdered<_> = queue
             .into_iter()
             .enumerate()
             .map(|(index, queued)| {
                 let previous = index.checked_sub(1).map(|previous| &turns[previous]);
-                self.process(queued, previous, &turns[index], &run)
+                let task = self.process(queued, previous, &turns[index], &run);
+                let samples = &samples;
+                async move {
+                    let done = task.await;
+                    self.finish_item(done, &mut samples.lock().unwrap())
+                }
             })
             .collect();
-        let mut samples = SampleReservoir::new(self.sample);
-        while let Some(done) = items.next().await {
-            report
-                .items
-                .push(self.finish_item(done, events, &mut samples)?);
+        while let Some(result) = items.next().await {
+            let result = result?;
+            result.announce(events);
+            report.items.push(result);
         }
+        drop(items);
+        let samples = samples.into_inner().unwrap();
 
-        if self.sample > 0 {
-            write_sample(
-                &run.layout.lock().unwrap().sample_path()?,
-                samples.rows(),
-                self.sample,
-            )?;
+        if self.sample > 0
+            && report
+                .items
+                .iter()
+                .any(|item| matches!(item.status, ItemStatus::Transcribed { .. }))
+        {
+            let path = run.layout.lock().unwrap().sample_path()?;
+            samples.write(&path)?;
         }
         Ok(report)
     }
@@ -344,6 +394,9 @@ impl Tafrigh {
             });
             let total = items.len();
             for (position, item) in items.into_iter().enumerate() {
+                if let Media::File(path) = &item.media {
+                    layout.protect_input(path)?;
+                }
                 let directory = if matches!(self.backend, Backend::Captions(_))
                     && self.output_mode == OutputMode::SideBySide
                 {
@@ -414,16 +467,10 @@ impl Tafrigh {
         turn.started.fire();
 
         let link = item.link.clone();
-        let outcome = match destination {
-            Destination::Unusable(error) => Outcome::Failed(error),
-            Destination::Planned(target) if self.skip_existing && target.exists(&self.output) => {
-                Outcome::Skipped
-            }
-            destination => self
-                .work(item, &info, destination, download, &turn.sent, run)
-                .await
-                .unwrap_or_else(Outcome::Failed),
-        };
+        let outcome = self
+            .work(item, &info, destination, download, &turn.sent, run)
+            .await
+            .unwrap_or_else(Outcome::Failed);
         // Also when it failed before sending everything, or did not transcribe at all.
         turn.sent.fire();
         drop(slot);
@@ -455,34 +502,35 @@ impl Tafrigh {
                     .await?;
                 let target = run.layout.lock().unwrap().downloaded(&path)?;
                 item.media = Media::File(path);
-                if self.skip_existing && target.exists(&self.output) {
-                    return Ok(Outcome::Skipped);
-                }
                 target
             }
             Destination::Unusable(err) => return Err(err),
         };
-        let (media, segments) = self
-            .transcribe_item(&item, info, run.events, download, sent)
-            .await?;
-        Ok(Outcome::Transcribed(Transcript {
-            target,
-            media,
-            segments,
-        }))
+        if self.complete(&target) {
+            return Ok(Outcome::Skipped);
+        }
+        self.transcribe_item(&item, info, run.events, download, sent, target)
+            .await
+            .map(Outcome::Transcribed)
+    }
+
+    fn complete(&self, target: &Target) -> bool {
+        self.skip_existing && target.exists(&self.output)
     }
 
     /// Starts downloading a remote item ahead of its turn, unless it will not be transcribed.
     fn prefetch(&self, item: &MediaItem, destination: &Destination) -> Option<PrefetchedDownload> {
+        if matches!(self.backend, Backend::Captions(_))
+            || !matches!(item.media, Media::Remote { .. })
+        {
+            return None;
+        }
         let needed = match destination {
-            Destination::Planned(target) => !(self.skip_existing && target.exists(&self.output)),
+            Destination::Planned(target) => !self.complete(target),
             Destination::AfterDownload => true,
             Destination::Unusable(_) => false,
         };
-        if !needed
-            || matches!(self.backend, Backend::Captions(_))
-            || !matches!(item.media, Media::Remote { .. })
-        {
+        if !needed {
             return None;
         }
         let ytdlp = self.ytdlp.clone();
@@ -501,17 +549,28 @@ impl Tafrigh {
         events: &dyn Progress<Event>,
         download: Option<PrefetchedDownload>,
         sent: &Signal,
-    ) -> Result<(Option<PathBuf>, Vec<Segment>)> {
+        target: Target,
+    ) -> Result<Transcript> {
         let transcriber = match &self.backend {
             Backend::Captions(provider) => {
                 events.report(Event::FetchingCaptions { item: info.clone() });
                 let segments = provider.fetch(item, &self.ytdlp).await?;
-                return Ok((None, segments));
+                return Ok(Transcript {
+                    target,
+                    media: None,
+                    skipped: 0,
+                    segments,
+                });
             }
-            Backend::Media(transcriber) => transcriber,
+            Backend::Media(transcriber) => transcriber.clone(),
+            Backend::Pending(load) => load.clone().await.map_err(Error::Setup)?,
         };
         let path = self.media_path(item, info, events, download).await?;
+        let skipped = AtomicUsize::new(0);
         let progress = |event: TranscribeEvent| {
+            if matches!(event, TranscribeEvent::ChunkSkipped { .. }) {
+                skipped.fetch_add(1, Ordering::Relaxed);
+            }
             if matches!(event, TranscribeEvent::Segmented { .. }) {
                 sent.fire();
             }
@@ -521,7 +580,12 @@ impl Tafrigh {
             });
         };
         let segments = transcriber.transcribe(&path, &progress).await?;
-        Ok((Some(path), segments))
+        Ok(Transcript {
+            target,
+            media: Some(path),
+            skipped: skipped.into_inner(),
+            segments,
+        })
     }
 
     async fn media_path(
@@ -543,14 +607,9 @@ impl Tafrigh {
         })
     }
 
-    /// Writes a transcribed item and reports how it went; only errors that should stop the
+    /// Writes a transcribed item. Only errors that should stop the
     /// whole run are returned.
-    fn finish_item(
-        &self,
-        done: Done,
-        events: &dyn Progress<Event>,
-        samples: &mut SampleReservoir,
-    ) -> Result<ItemReport> {
+    fn finish_item(&self, done: Done, samples: &mut SampleReservoir) -> Result<ItemReport> {
         let Done {
             info,
             link,
@@ -558,7 +617,6 @@ impl Tafrigh {
         } = done;
         let written = match outcome {
             Outcome::Skipped => {
-                events.report(Event::ItemSkipped { item: info.clone() });
                 return Ok(ItemReport {
                     item: info,
                     status: ItemStatus::Skipped,
@@ -572,23 +630,9 @@ impl Tafrigh {
             Outcome::Failed(err) => Err(err),
         };
         let status = match written {
-            Ok((segments, outputs)) => {
-                events.report(Event::ItemFinished {
-                    item: info.clone(),
-                    segments,
-                    outputs: outputs.clone(),
-                });
-                ItemStatus::Transcribed { segments, outputs }
-            }
-            Err(err @ Error::ToolUnavailable { .. }) => return Err(err),
-            Err(err) => {
-                let error = Arc::new(err);
-                events.report(Event::ItemFailed {
-                    item: info.clone(),
-                    error: error.clone(),
-                });
-                ItemStatus::Failed(error)
-            }
+            Ok((segments, outputs)) => ItemStatus::Transcribed { segments, outputs },
+            Err(err @ (Error::ToolUnavailable { .. } | Error::Setup(_))) => return Err(err),
+            Err(err) => ItemStatus::Failed(Arc::new(err)),
         };
         Ok(ItemReport { item: info, status })
     }
@@ -605,6 +649,7 @@ impl Tafrigh {
             target,
             media,
             segments,
+            skipped,
         } = transcript;
         if self.output.needs_words()
             && !segments.is_empty()
@@ -615,7 +660,12 @@ impl Tafrigh {
                 info.id
             );
         }
-        let written = self.output.write(&target.dir, &target.name, &segments)?;
+        let written =
+            self.output
+                .write_result(&target.dir, &target.name, &segments, skipped == 0)?;
+        if skipped > 0 {
+            return Err(Error::Incomplete { skipped });
+        }
         if self.sample > 0 {
             for segment in written.segments {
                 samples.push(SampleRow {
@@ -703,6 +753,7 @@ struct Transcript {
     target: Target,
     /// The media file transcribed; `None` for captions.
     media: Option<PathBuf>,
+    skipped: usize,
     segments: Vec<Segment>,
 }
 
@@ -805,47 +856,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn prefetches_the_next_remote_download_during_transcription() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let log = dir.join("events.log");
-        let script = dir.join("yt-dlp.sh");
-        let script_body = r#"#!/bin/sh
-if [ "$1" = "--flat-playlist" ]; then
-  printf '%s\n' '{"entries":[{"id":"item1","title":"One","webpage_url":"https://example.com/item1"},{"id":"item2","title":"Two","webpage_url":"https://example.com/item2"}]}'
-  exit 0
-fi
-template=
-previous=
-for arg in "$@"; do
-  if [ "$previous" = "-o" ]; then template=$arg; fi
-  previous=$arg
-done
-url=
-for arg in "$@"; do url=$arg; done
-case "$url" in
-  *item1*) id=item1 ;;
-  *item2*) id=item2 ;;
-  *) exit 1 ;;
-esac
-path=$(printf '%s' "$template" | sed 's/%(id)s/'"$id"'/g; s/%(ext)s/wav/g')
-mkdir -p "$(dirname "$path")"
-printf '%s download start %s\n' "$(date +%s)" "$id" >> "__LOG__"
-printf 'audio' > "$path"
-printf '%s\n' "$path"
-"#
-        .replace("__LOG__", log.to_str().unwrap());
-        std::fs::write(&script, script_body).unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
-
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/yt-dlp-prefetch.sh");
         let transcriber = RecordingTranscriber { log: log.clone() };
         let tafrigh = Tafrigh::builder(transcriber)
             .output(OutputWriter::new().formats([BuiltinFormat::Txt]))
             .output_mode(OutputMode::Flat(dir.join("outputs")))
-            .ytdlp(YtDlp::new(dir.join("downloads")).program(&script))
+            .ytdlp(
+                YtDlp::new(dir.join("downloads"))
+                    .program(script)
+                    .args(["--event-log", log.to_str().unwrap()]),
+            )
             .build();
         let events = Mutex::new(Vec::new());
         let collect = |event: Event| events.lock().unwrap().push(event);
@@ -941,6 +965,14 @@ printf '%s\n' "$path"
             .build();
         let finished = Mutex::new(Vec::new());
         let collect = |event: Event| {
+            if let Event::ItemStarted { ref item, .. } = event
+                && &*item.id == "c_50"
+            {
+                assert!(
+                    dir.join("out/b_50.txt").exists(),
+                    "the second transcript should already be durable"
+                );
+            }
             if let Event::ItemFinished { item, .. } = event {
                 finished.lock().unwrap().push(item.id.to_string());
             }

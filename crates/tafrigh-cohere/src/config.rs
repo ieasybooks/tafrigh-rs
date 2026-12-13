@@ -63,6 +63,8 @@ pub struct CohereConfig {
     pub device: Device,
     /// Maximum concurrent requests in a GPU batch; 8 by default. CPU uses one at a time.
     pub batch_size: usize,
+    /// Group consecutive chunks of one recording, flush at EOF and log the model digest.
+    pub fixed_batches: bool,
     /// Maximum time to collect a partial GPU batch; 10 ms by default.
     pub batch_wait: Duration,
     /// Native inference threads, at most [`MAX_THREADS`]. 0, the default, uses available CPU
@@ -81,6 +83,7 @@ impl Default for CohereConfig {
             language: Language::default(),
             device: Device::default(),
             batch_size: 8,
+            fixed_batches: false,
             batch_wait: Duration::from_millis(10),
             threads: 0,
         }
@@ -97,6 +100,14 @@ impl CohereConfig {
     }
 
     pub(crate) fn validate(&self) -> Result<(), CohereError> {
+        if let ModelSource::Variant(variant) = self.model
+            && variant.is_tashkeel()
+            && self.language != Language::Arabic
+        {
+            return Err(CohereError::Config(
+                "NAMAA Tashkeel models only support Arabic (ar)".into(),
+            ));
+        }
         if self.batch_size == 0 || self.batch_size > MAX_BATCH_SIZE {
             return Err(CohereError::Config(format!(
                 "batch_size must be between 1 and {MAX_BATCH_SIZE}"
@@ -126,6 +137,16 @@ impl CohereConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tashkeel_requires_arabic() {
+        for variant in crate::ModelVariant::ALL {
+            let mut config = CohereConfig::new(variant);
+            config.validate().unwrap();
+            config.language = Language::English;
+            assert_eq!(config.validate().is_err(), variant.is_tashkeel());
+        }
+    }
 
     #[test]
     fn parses_only_supported_languages() {

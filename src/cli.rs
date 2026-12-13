@@ -122,7 +122,7 @@ pub struct Args {
     /// YouTube: required exact caption language (e.g. ar or en-US); no patterns or lists.
     /// Prefers manual captions, then original automatic captions; never translates.
     /// Wit: language of the apps; detected from the tokens when omitted.
-    /// Cohere: ar (the default; also handles Arabic-English code-switching) or en.
+    /// Cohere: ar (the default, including Arabic-English code-switching) or en. NAMAA supports ar only.
     /// Audar and TinyASR: ar (Arabic, the only supported language).
     #[usage(short = 'l', long, value_name = "LANG")]
     pub language: Option<String>,
@@ -217,7 +217,7 @@ pub struct Output {
     pub formats: Vec<FormatChoice>,
 
     /// Also write word timings as <id>.words.<ext> for each chosen srt, vtt, csv, tsv or json
-    /// format (one cue or row per word).
+    /// format (one cue or row per word). Cohere requires a v2- or v2-nano- model for this.
     #[usage(long, negate = "no-words")]
     pub words: bool,
 
@@ -425,9 +425,10 @@ pub enum WitEndpoint {
 /// Models that run on this machine.
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct Models {
-    /// Model variant or local .gguf decoder file. Cohere Transcribe Arabic (V1): bf16, f16,
-    /// q8_0 (default), q6_k, q5_k_m or q4_k_m; Cohere Transcribe 2.0: the same with a v2-
-    /// prefix, such as v2-q8_0. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
+    /// Model variant or local .gguf decoder file. Cohere V1 accepts bf16, f16, q8_0 (default),
+    /// q6_k, q5_k_m or q4_k_m. Prefix the same names with v2- for Cohere Transcribe 2.0
+    /// or v2-nano- for 2.0 Nano, e.g. v2-nano-q4_k_m. For Arabic with diacritics, use NAMAA
+    /// v2-tashkeel-bf16 or v2-nano-tashkeel-bf16. Audar: turbo-q8_0 (default), turbo-q4_k_m, turbo-bf16,
     /// flash-q8_0, flash-q4_k_m or flash-bf16. Local Audar files require --audar-mmproj.
     #[usage(long, value_name = "VARIANT|FILE", value_hint = usage_rs::ValueHint::FilePath)]
     pub model: Option<String>,
@@ -445,6 +446,10 @@ pub struct Models {
     /// Maximum chunks in a Cohere GPU batch (1–64; default 8). CPU processes one at a time.
     #[usage(long, value_name = "N")]
     pub cohere_batch_size: Option<usize>,
+
+    /// Compare Cohere models using fixed windows, consecutive per-file batches and a logged model SHA-256. Implies --vad none.
+    #[usage(long, negate = "no-cohere-fixed-batches")]
+    pub cohere_fixed_batches: bool,
 
     /// Native inference threads, at most the available CPU parallelism and 512. Omitted or 0:
     /// Cohere GPU uses available CPUs minus two (at least one), CPU at most eight.
@@ -470,7 +475,7 @@ pub struct Tools {
     #[usage(long, value_name = "DIR", value_hint = usage_rs::ValueHint::DirPath)]
     pub download_dir: Option<PathBuf>,
 
-    /// Save yt-dlp's metadata for each URL as <id>.info.json.
+    /// Save yt-dlp's metadata for each URL as .tafrigh-metadata/<id>.info.json in the download directory.
     #[usage(long, negate = "no-save-metadata")]
     pub save_metadata: bool,
 
@@ -608,6 +613,8 @@ mod tests {
             "--no-skip-existing",
             "--save-metadata",
             "--no-save-metadata",
+            "--cohere-fixed-batches",
+            "--no-cohere-fixed-batches",
         ]);
         assert_eq!(args.output.dir, Some("last".into()));
         assert_eq!(
@@ -621,6 +628,24 @@ mod tests {
         assert!(!args.output.keep_uncompacted);
         assert!(!args.output.skip_existing);
         assert!(!args.tools.save_metadata);
+        assert!(!args.models.cohere_fixed_batches);
+    }
+
+    #[test]
+    fn every_builtin_format_is_accepted_and_offered_for_completion() {
+        let choices = usage_rs::test::candidates(Cli::spec(), "tafrigh transcribe --format ");
+        for format in BuiltinFormat::SEGMENT_LEVEL
+            .into_iter()
+            .chain(BuiltinFormat::WORD_LEVEL)
+        {
+            let name = format.name();
+            let args = parse(&["recording.mp3", "--transcriber", "wit", "--format", name]);
+            assert_eq!(args.output.formats, [FormatChoice::One(format)]);
+            assert!(
+                choices.iter().any(|choice| choice == name),
+                "missing {name}"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,10 @@
 
 The `tafrigh-cohere` crate statically links the pinned transcribe.cpp source and Rust bindings (version in `crates/tafrigh-transcribe/native/upstream.json`) through the local `tafrigh-transcribe` package, which carries the Cohere patches. The original native source and licenses are bundled in that package. transcribe.cpp vendors ggml, miniz and Silero VAD code; all are MIT-licensed. The following authoritative notices accompany that code. Cohere Transcribe Arabic 07-2026 and Cohere Transcribe 2.0 weights are Apache-2.0, downloaded separately, and are not bundled in tafrigh binaries. The small test audio fixture is separately attributed in `tests/fixtures/README.md`.
 
+## NAMAA Tashkeel conversion tables
+
+The tables in `tafrigh-cohere/tashkeel` include the tokenizer, alignment vocabulary, preprocessing constants and model metadata from Cohere Transcribe 2.0 and 2.0 Nano, packaged by handy-computer. These assets are licensed under Apache 2.0. The license text is in `tests/fixtures/LICENSE-APACHE-2.0` in the crate and `licenses/tafrigh-llama/native/LICENSE-APACHE` in the release archive. tafrigh adapts the metadata for NAMAA's Arabic-only direct prompt and output length and adds tensor offsets for the two NAMAA checkpoints. The weights are downloaded separately.
+
 ## transcribe.cpp
 
 ```text

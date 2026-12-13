@@ -71,6 +71,15 @@ pub struct WitConfig {
     pub ffmpeg: PathBuf,
 }
 
+pub(crate) fn distinct_tokens(tokens: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tokens
+        .into_iter()
+        .map(|token| token.into().trim().to_owned())
+        .filter(|token| !token.is_empty() && seen.insert(token.clone()))
+        .collect()
+}
+
 impl WitConfig {
     /// Concurrent requests per token that keep up with `requests_per_second` when each request
     /// carries up to `request` of audio. Wit answers at about the pace of the audio, and upload
@@ -81,18 +90,14 @@ impl WitConfig {
             .clamp(1.0, 64.0) as usize
     }
 
-    /// Defaults for the given tokens; blank tokens are dropped.
+    /// Defaults for the given tokens. Blank tokens and repeats are dropped.
     pub fn new<I, S>(tokens: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         Self {
-            tokens: tokens
-                .into_iter()
-                .map(|token| token.into().trim().to_owned())
-                .filter(|token| !token.is_empty())
-                .collect(),
+            tokens: distinct_tokens(tokens),
             language: None,
             endpoint: Endpoint::default(),
             api_url: "https://api.wit.ai".into(),
@@ -125,13 +130,19 @@ impl WitConfig {
             .min(self.request_timeout)
     }
 
-    pub(crate) fn request_interval(&self) -> Result<Duration, WitError> {
+    /// Minimum time between request starts on each token, if representable.
+    pub fn request_interval(&self) -> Result<Duration, WitError> {
         Duration::try_from_secs_f64(1.0 / self.requests_per_second).map_err(|_| {
             WitError::Config("the request rate is too small to represent an interval".into())
         })
     }
 
-    pub(crate) fn validate(&self) -> Result<(), WitError> {
+    /// Checks settings before starting any requests or allocating scheduler permits.
+    pub fn validate(&self) -> Result<(), WitError> {
+        self.schedule().map(|_| ())
+    }
+
+    pub(crate) fn schedule(&self) -> Result<crate::scheduler::Schedule, WitError> {
         let fail = |message: &str| Err(WitError::Config(message.to_owned()));
         if self.tokens.is_empty() {
             return fail("at least one Wit client access token is required");
@@ -139,14 +150,14 @@ impl WitConfig {
         if !(self.requests_per_second.is_finite() && self.requests_per_second > 0.0) {
             return fail("requests per second must be positive");
         }
-        self.request_interval()?;
+        let interval = self.request_interval()?;
         if self.max_in_flight_per_token == 0 || self.max_attempts == 0 {
             return fail("in-flight requests and attempts must be at least 1");
         }
         if self.audio_limit().is_zero() {
             return fail("the maximum audio per request must be positive");
         }
-        Ok(())
+        crate::scheduler::Schedule::new(self.tokens.len(), self.max_in_flight_per_token, interval)
     }
 }
 
@@ -198,6 +209,21 @@ mod tests {
             debug.contains("[2 redacted]") && !debug.contains("secret"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn repeated_tokens_share_one_budget() {
+        let c = WitConfig::new(["token", "other", " token ", "other", ""]);
+        assert_eq!(c.tokens, ["token", "other"]);
+    }
+
+    #[test]
+    fn excessive_concurrency_is_an_error() {
+        let mut config = WitConfig::new(["one", "two"]);
+        for limit in [usize::MAX, tokio::sync::Semaphore::MAX_PERMITS / 2 + 1] {
+            config.max_in_flight_per_token = limit;
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

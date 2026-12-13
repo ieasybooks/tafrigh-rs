@@ -4,13 +4,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tafrigh::audio::{AudioChunk, SAMPLE_RATE};
-use tafrigh::{BoxError, ChunkRecognizer, Recognition};
+use tafrigh::{BoxError, ChunkRecognizer, Recognition, Utterance, Word};
 use tokio::sync::{mpsc, oneshot};
 use transcribe_cpp::{
-    Backend, DeviceType, Model, ModelOptions, RunOptions, Session, SessionOptions,
+    Backend, DeviceType, Model, ModelOptions, RunOptions, Session, SessionOptions, TimestampKind,
+    Transcript,
 };
 
-use crate::{CohereConfig, CohereError, DownloadProgress, MAX_THREADS};
+use crate::{CohereConfig, CohereError, DownloadProgress, MAX_THREADS, ModelSource};
 
 /// One sample at 16 kHz, in nanoseconds.
 const SAMPLE_NANOS: u64 = 1_000_000_000 / SAMPLE_RATE as u64;
@@ -27,13 +28,78 @@ static BACKENDS: OnceLock<Result<(), String>> = OnceLock::new();
 #[derive(Debug, Clone)]
 pub struct CohereRecognizer {
     backend: String,
+    is_v2: bool,
     device_name: String,
     max_audio_duration: Duration,
     /// `max_audio_duration` in samples, so chunks are checked exactly.
     max_samples: usize,
     batch_size: usize,
     threads: usize,
-    requests: mpsc::Sender<Request>,
+    word_timings: bool,
+    requests: Queue,
+}
+
+#[derive(Debug, Clone)]
+enum Queue {
+    Dynamic(mpsc::Sender<Request>),
+    Fixed(mpsc::Sender<Vec<Request>>),
+}
+
+impl Queue {
+    async fn closed(&self) {
+        match self {
+            Self::Dynamic(tx) => tx.closed().await,
+            Self::Fixed(tx) => tx.closed().await,
+        }
+    }
+}
+
+enum Batches {
+    Dynamic {
+        receiver: mpsc::Receiver<Request>,
+        size: usize,
+        wait: Duration,
+    },
+    Fixed(mpsc::Receiver<Vec<Request>>),
+}
+
+impl Batches {
+    fn channel(fixed: bool, size: usize, wait: Duration) -> (Queue, Self) {
+        if fixed {
+            // A single message owns a whole file-local group. One queued group
+            // allows the next batch to prepare while the current batch is running.
+            let (tx, rx) = mpsc::channel(1);
+            (Queue::Fixed(tx), Self::Fixed(rx))
+        } else {
+            let (tx, receiver) = mpsc::channel(size);
+            (
+                Queue::Dynamic(tx),
+                Self::Dynamic {
+                    receiver,
+                    size,
+                    wait,
+                },
+            )
+        }
+    }
+
+    async fn next(&mut self) -> Option<Vec<Request>> {
+        match self {
+            Self::Dynamic {
+                receiver,
+                size,
+                wait,
+            } => {
+                let first = receiver.recv().await?;
+                Some(collect_batch(receiver, first, *size, *wait).await)
+            }
+            Self::Fixed(rx) => {
+                let mut group = rx.recv().await?;
+                group.retain(|request| !request.reply.is_closed());
+                Some(group)
+            }
+        }
+    }
 }
 
 struct Request {
@@ -41,6 +107,16 @@ struct Request {
     /// Where the chunk is, for warnings: its index and source start and end in seconds.
     chunk: (usize, f64, f64),
     reply: oneshot::Sender<Result<Recognition, CohereError>>,
+}
+
+impl Request {
+    fn new(chunk: &AudioChunk, reply: oneshot::Sender<Result<Recognition, CohereError>>) -> Self {
+        Self {
+            pcm: pcm_f32(chunk),
+            chunk: (chunk.index, chunk.start, chunk.end),
+            reply,
+        }
+    }
 }
 
 impl CohereRecognizer {
@@ -59,17 +135,60 @@ impl CohereRecognizer {
         config: CohereConfig,
         progress: impl Fn(DownloadProgress) + Send + Sync,
     ) -> Result<Self, CohereError> {
+        Self::load_inner(config, progress, TimestampKind::None).await
+    }
+
+    /// Like [`Self::load_with_progress`], with native word alignment for V2 and V2 Nano.
+    /// Pass `|_| {}` to ignore download progress. V1 does not support word timings.
+    pub async fn load_with_word_timings(
+        config: CohereConfig,
+        progress: impl Fn(DownloadProgress) + Send + Sync,
+    ) -> Result<Self, CohereError> {
+        if matches!(&config.model, ModelSource::Variant(variant) if !variant.is_v2()) {
+            return Err(CohereError::Config(
+                "word timings require Cohere Transcribe 2.0 or 2.0 Nano".into(),
+            ));
+        }
+        Self::load_inner(config, progress, TimestampKind::Word).await
+    }
+
+    async fn load_inner(
+        config: CohereConfig,
+        progress: impl Fn(DownloadProgress) + Send + Sync,
+        timestamps: TimestampKind,
+    ) -> Result<Self, CohereError> {
         config.validate()?;
         let path = config
             .model
             .resolve(config.model_dir.as_deref(), &progress)
             .await?;
+        if config.fixed_batches {
+            let file = path.clone();
+            let digest =
+                tokio::task::spawn_blocking(move || tafrigh::models::file_sha256(&file)).await??;
+            tracing::info!("Cohere fixed batches, model SHA-256 {digest}");
+        }
         let settings = config.clone();
-        let (session, threads) =
-            tokio::task::spawn_blocking(move || load_session(&settings, &path)).await??;
-        let model = session.model();
-        let backend = model.backend();
-        let device_name = model.device()?.description;
+        let LoadedSession {
+            session,
+            threads,
+            is_v2,
+            supports_words,
+            device,
+        } = tokio::task::spawn_blocking(move || load_session(&settings, &path)).await??;
+        let word_timings = timestamps == TimestampKind::Word;
+        if word_timings && !supports_words {
+            return Err(CohereError::Config(
+                "this Cohere model does not support word timings".into(),
+            ));
+        }
+        let backend = session.model().backend();
+        let batch_size = if is_gpu(&device) {
+            config.batch_size
+        } else {
+            1
+        };
+        let device_name = device.description;
         let limits = session.limits()?;
         let limit_ms = limits.effective_max_audio_ms;
         let max_audio_duration = u64::try_from(limit_ms)
@@ -81,11 +200,6 @@ impl CohereRecognizer {
                     .saturating_sub(Duration::from_nanos(SAMPLE_NANOS))
                     .min(MAX_AUDIO_DURATION)
             });
-        let batch_size = if is_gpu(&model.device()?) {
-            config.batch_size
-        } else {
-            1
-        };
         tracing::debug!(
             backend,
             device = %device_name,
@@ -94,29 +208,31 @@ impl CohereRecognizer {
             threads,
             "opened Cohere session"
         );
-        let (requests, receiver) = mpsc::channel(batch_size);
+        let (requests, batches) =
+            Batches::channel(config.fixed_batches, batch_size, config.batch_wait);
         let options = RunOptions {
             language: Some(config.language.code().into()),
-            timestamps: transcribe_cpp::TimestampKind::None,
+            timestamps,
             // Cohere hard-codes the <|pnc|> prompt; it has no PNC toggle.
             ..RunOptions::default()
         };
-        tokio::spawn(worker(
-            session,
-            receiver,
-            options,
-            batch_size,
-            config.batch_wait,
-        ));
+        tokio::spawn(worker(session, batches, options));
         Ok(Self {
             backend,
+            is_v2,
             device_name,
             max_audio_duration,
             max_samples: samples_in(max_audio_duration),
             batch_size,
             threads,
+            word_timings,
             requests,
         })
+    }
+
+    /// Whether the loaded architecture is Cohere Transcribe 2, including Nano.
+    pub fn is_v2(&self) -> bool {
+        self.is_v2
     }
 
     /// Native name of the actual compute backend, such as `CPU`, `CUDA0` or `Metal`.
@@ -145,7 +261,15 @@ fn is_gpu(device: &transcribe_cpp::Device) -> bool {
     matches!(device.device_type, DeviceType::Gpu | DeviceType::Igpu)
 }
 
-fn load_session(config: &CohereConfig, path: &Path) -> Result<(Session, usize), CohereError> {
+struct LoadedSession {
+    session: Session,
+    threads: usize,
+    is_v2: bool,
+    supports_words: bool,
+    device: transcribe_cpp::Device,
+}
+
+fn load_session(config: &CohereConfig, path: &Path) -> Result<LoadedSession, CohereError> {
     // Validate the file before initializing native backends or allocating weights.
     if !std::fs::metadata(path)?.is_file() {
         return Err(CohereError::Config(
@@ -196,15 +320,17 @@ fn open_session(
     config: &CohereConfig,
     path: &Path,
     options: &ModelOptions,
-) -> Result<(Session, usize), CohereError> {
+) -> Result<LoadedSession, CohereError> {
     let model = Model::load_with(path, options)?;
-    // V1 loads as `cohere_asr`, Cohere Transcribe 2.0 as `cohere_v2`.
-    if !matches!(model.arch().as_str(), "cohere_asr" | "cohere_v2") {
-        return Err(CohereError::Config(format!(
-            "expected a Cohere GGUF model, found architecture {:?}",
-            model.arch()
-        )));
-    }
+    let is_v2 = match model.arch().as_str() {
+        "cohere_asr" => false,
+        "cohere_v2" => true,
+        arch => {
+            return Err(CohereError::Config(format!(
+                "expected a Cohere GGUF model, found architecture {arch:?}"
+            )));
+        }
+    };
     let capabilities = model.capabilities()?;
     if capabilities.native_sample_rate != SAMPLE_RATE as i32 {
         return Err(CohereError::Config(
@@ -221,9 +347,14 @@ fn open_session(
             config.language
         )));
     }
+    let supports_words = matches!(
+        capabilities.max_timestamp_kind,
+        TimestampKind::Word | TimestampKind::Token
+    );
+    let device = model.device()?;
     let threads = if config.threads == 0 {
         let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        automatic_threads(is_gpu(&model.device()?), available)
+        automatic_threads(is_gpu(&device), available)
     } else {
         config.threads
     };
@@ -231,7 +362,13 @@ fn open_session(
         n_threads: threads as i32,
         ..SessionOptions::default()
     })?;
-    Ok((session, threads))
+    Ok(LoadedSession {
+        session,
+        threads,
+        is_v2,
+        supports_words,
+        device,
+    })
 }
 
 /// Leave room for decoding and VAD on GPU. On CPU, preserve the native eight-thread ceiling
@@ -244,8 +381,42 @@ fn automatic_threads(gpu: bool, available: usize) -> usize {
     }
 }
 
+impl CohereRecognizer {
+    async fn recognize_individually(
+        &self,
+        chunks: &[&AudioChunk],
+    ) -> Vec<Result<Recognition, BoxError>> {
+        let mut results = Vec::new();
+        for chunk in chunks {
+            results.push(self.recognize(chunk).await);
+        }
+        results
+    }
+
+    async fn answer(
+        &self,
+        chunk: &AudioChunk,
+        result: oneshot::Receiver<Result<Recognition, CohereError>>,
+    ) -> Result<Recognition, BoxError> {
+        let answer = tafrigh::models::worker_reply(result, self.requests.closed())
+            .await
+            .ok_or(CohereError::WorkerStopped)?;
+        let mut recognition = answer?;
+        if self.word_timings {
+            for utterance in &mut recognition.utterances {
+                fit_edge_words(&mut utterance.words, chunk);
+            }
+        }
+        Ok(recognition)
+    }
+}
+
 #[async_trait]
 impl ChunkRecognizer for CohereRecognizer {
+    fn fixed_batch_size(&self) -> Option<usize> {
+        matches!(self.requests, Queue::Fixed(_)).then_some(self.batch_size)
+    }
+
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         if chunk.samples.len() > self.max_samples {
             return Err(Box::new(CohereError::Config(format!(
@@ -259,34 +430,73 @@ impl ChunkRecognizer for CohereRecognizer {
         if chunk.samples.len() < MIN_SAMPLES {
             return Ok(Recognition::default());
         }
-        // Wait for queue capacity before allocating another float PCM buffer.
-        // Concurrent files can otherwise retain prepared buffers outside the queue.
-        let permit = self
-            .requests
-            .reserve()
-            .await
-            .map_err(|_| CohereError::WorkerStopped)?;
-        let (reply, mut result) = oneshot::channel();
-        permit.send(Request {
-            pcm: pcm_f32(chunk),
-            chunk: (chunk.index, chunk.start, chunk.end),
-            reply,
-        });
-        // A reserved permit can enqueue after the worker has dropped its receiver.
-        // In that case the queued reply sender stays alive, but nobody can answer it.
-        let answer = tokio::select! {
-            biased;
-            answer = &mut result => answer.map_err(|_| CohereError::WorkerStopped)?,
-            () = self.requests.closed() => {
-                // A reply may arrive between polling `result` and observing closure.
-                result.try_recv().map_err(|_| CohereError::WorkerStopped)?
+        let (reply, result) = oneshot::channel();
+        match &self.requests {
+            Queue::Dynamic(sender) => {
+                let permit = sender
+                    .reserve()
+                    .await
+                    .map_err(|_| CohereError::WorkerStopped)?;
+                permit.send(Request::new(chunk, reply));
             }
+            Queue::Fixed(sender) => {
+                let permit = sender
+                    .reserve()
+                    .await
+                    .map_err(|_| CohereError::WorkerStopped)?;
+                permit.send(vec![Request::new(chunk, reply)]);
+            }
+        }
+        self.answer(chunk, result).await
+    }
+
+    async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
+        let Queue::Fixed(sender) = &self.requests else {
+            return self.recognize_individually(chunks).await;
         };
-        Ok(answer?)
+        if chunks.len() > self.batch_size
+            || chunks.iter().any(|c| c.samples.len() > self.max_samples)
+        {
+            return self.recognize_individually(chunks).await;
+        }
+        let count = chunks
+            .iter()
+            .filter(|c| c.samples.len() >= MIN_SAMPLES)
+            .count();
+        if count == 0 {
+            return chunks.iter().map(|_| Ok(Recognition::default())).collect();
+        }
+        // Reserve space before allocating float PCM, even for partial groups.
+        let Ok(permit) = sender.reserve().await else {
+            return chunks
+                .iter()
+                .map(|_| Err(CohereError::WorkerStopped.into()))
+                .collect();
+        };
+        let mut pending = Vec::with_capacity(chunks.len());
+        let mut group = Vec::with_capacity(count);
+        for chunk in chunks {
+            if chunk.samples.len() < MIN_SAMPLES {
+                pending.push(None);
+                continue;
+            }
+            let (reply, result) = oneshot::channel();
+            group.push(Request::new(chunk, reply));
+            pending.push(Some(result));
+        }
+        permit.send(group);
+        let mut results = Vec::with_capacity(chunks.len());
+        for (chunk, response) in chunks.iter().zip(pending) {
+            results.push(match response {
+                Some(rx) => self.answer(chunk, rx).await,
+                None => Ok(Recognition::default()),
+            });
+        }
+        results
     }
 
     fn word_timings(&self) -> bool {
-        false
+        self.word_timings
     }
 
     fn max_audio_duration(&self) -> Option<Duration> {
@@ -306,6 +516,23 @@ fn samples_in(duration: Duration) -> usize {
     usize::try_from(duration.as_nanos() / u128::from(SAMPLE_NANOS)).unwrap_or(usize::MAX)
 }
 
+/// The aligner can place a word entirely in the padding. Clamping both ends to the
+/// speech boundary would make that subtitle disappear. Reserve one alignment frame
+/// (10 ms) per word at a crowded edge, keeping the other boundaries in place.
+fn fit_edge_words(words: &mut [Word], chunk: &AudioChunk) {
+    let start = chunk.lead_in;
+    let duration = chunk.end - chunk.start;
+    let end = start + duration;
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        return;
+    };
+    // The subtitle writers round to milliseconds.
+    if duration <= 0.0 || (first.end - start >= 0.001 && end - last.start >= 0.001) {
+        return;
+    }
+    Word::fit(words, start, end);
+}
+
 fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
     #[cfg(test)]
     tests::converting_pcm();
@@ -316,11 +543,11 @@ fn pcm_f32(chunk: &AudioChunk) -> Vec<f32> {
 /// tokens, the chunk keeps the text produced until then (transcribe.cpp drops the repeats),
 /// with a warning, rather than failing; other errors fail the chunk.
 fn outcome(
-    result: Result<transcribe_cpp::Transcript, transcribe_cpp::Error>,
+    result: Result<Transcript, transcribe_cpp::Error>,
     (index, start, end): (usize, f64, f64),
 ) -> Result<Recognition, CohereError> {
     let (partial, problem) = match result {
-        Ok(transcript) => return Ok(recognition(&transcript.text)),
+        Ok(transcript) => return Ok(recognition(transcript)),
         Err(transcribe_cpp::Error::OutputRepetition {
             partial: Some(partial),
             ..
@@ -338,15 +565,90 @@ fn outcome(
         Err(error) => return Err(CohereError::Inference(Arc::new(error))),
     };
     tracing::warn!("chunk #{index} ({start:.2}s–{end:.2}s): {problem}");
-    Ok(recognition(&partial.text))
+    Ok(recognition(*partial))
 }
 
-fn recognition(text: &str) -> Recognition {
-    if text.trim().is_empty() {
-        Recognition::default()
-    } else {
-        Recognition::text(text.trim())
+fn recognition(transcript: Transcript) -> Recognition {
+    let text = transcript.text.trim();
+    if text.is_empty() {
+        return Recognition::default();
     }
+    // Keep times relative to the padded audio. The chunked transcriber maps them to the file.
+    let mut words: Vec<Word> = transcript
+        .words
+        .into_iter()
+        .filter(|word| word.t0_ms >= 0 && word.t1_ms >= word.t0_ms && !word.text.trim().is_empty())
+        .map(|word| Word {
+            start: word.t0_ms as f64 / 1000.0,
+            end: word.t1_ms as f64 / 1000.0,
+            text: word.text,
+            confidence: None,
+        })
+        .collect();
+    preserve_display_text(text, &mut words);
+    Recognition {
+        utterances: vec![Utterance {
+            text: text.into(),
+            words,
+        }],
+    }
+}
+
+// CTC may omit standalone marks or the decoder's replacement character.
+// Only restore display text when the entire sequence agrees with the alignment.
+fn preserve_display_text(text: &str, words: &mut [Word]) {
+    if words.is_empty()
+        || (!text.contains(char::REPLACEMENT_CHARACTER)
+            && text.split_whitespace().count() <= words.len())
+    {
+        return;
+    }
+    let mut extras = Vec::new();
+    let mut replacements = Vec::new();
+    let mut next = 0;
+    for token in text.split_whitespace() {
+        if let Some(word) = words.get(next) {
+            if token == word.text {
+                next += 1;
+                continue;
+            }
+            if token
+                .chars()
+                .filter(|&ch| ch != char::REPLACEMENT_CHARACTER)
+                .eq(word.text.chars())
+            {
+                replacements.push((next, token));
+                next += 1;
+                continue;
+            }
+        }
+        if !token.chars().all(|ch| {
+            matches!(
+                ch,
+                '\u{064b}'..='\u{0652}' | '\u{0670}' | char::REPLACEMENT_CHARACTER
+            )
+        }) {
+            return;
+        }
+        extras.push((next, token));
+    }
+    if next != words.len() {
+        return;
+    }
+    for (index, token) in replacements {
+        token.clone_into(&mut words[index].text);
+    }
+    let mut prefix = String::new();
+    for (index, mark) in extras {
+        if index == 0 {
+            prefix.push_str(mark);
+            prefix.push(' ');
+        } else {
+            words[index - 1].text.push(' ');
+            words[index - 1].text.push_str(mark);
+        }
+    }
+    words[0].text.insert_str(0, &prefix);
 }
 
 async fn collect_batch(
@@ -373,15 +675,8 @@ async fn collect_batch(
     requests
 }
 
-async fn worker(
-    mut session: Session,
-    mut receiver: mpsc::Receiver<Request>,
-    options: RunOptions,
-    batch_size: usize,
-    batch_wait: Duration,
-) {
-    while let Some(first) = receiver.recv().await {
-        let requests = collect_batch(&mut receiver, first, batch_size, batch_wait).await;
+async fn worker(mut session: Session, mut batches: Batches, options: RunOptions) {
+    while let Some(requests) = batches.next().await {
         if requests.is_empty() {
             continue;
         }
@@ -451,12 +746,14 @@ mod tests {
         let (requests, receiver) = mpsc::channel(8);
         let recognizer = CohereRecognizer {
             backend: "fake".into(),
+            is_v2: false,
             device_name: "fake".into(),
             max_audio_duration: MAX_AUDIO_DURATION,
             max_samples: samples_in(MAX_AUDIO_DURATION),
             batch_size: 1,
             threads: 1,
-            requests,
+            word_timings: false,
+            requests: Queue::Dynamic(requests),
         };
         (recognizer, receiver)
     }
@@ -604,11 +901,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn comparison_batches_end_at_file_boundaries_even_with_zero_wait() {
+        for (cap, batch) in [(None, 3), (Some(2), 2), (Some(1), 1)] {
+            let groups = comparison_groups(cap).await;
+            let mut expected = Vec::new();
+            for positive in [false, true] {
+                let chunks = (0..5).map(|i| (positive, i)).collect::<Vec<_>>();
+                expected.extend(chunks.chunks(batch).map(<[_]>::to_vec));
+            }
+            assert_eq!(groups, expected, "in-flight limit {cap:?}");
+        }
+    }
+
+    async fn comparison_groups(max_in_flight: Option<usize>) -> Vec<Vec<(bool, usize)>> {
+        let (mut recognizer, _) = fake_recognizer();
+        recognizer.batch_size = 3;
+        let (queue, mut batches) = Batches::channel(true, 3, Duration::ZERO);
+        recognizer.requests = queue;
+        let worker = tokio::spawn(async move {
+            let mut groups = Vec::new();
+            while let Some(requests) = batches.next().await {
+                groups.push(
+                    requests
+                        .iter()
+                        .map(|r| (r.pcm[0] > 0., r.chunk.0))
+                        .collect::<Vec<_>>(),
+                );
+                for req in requests {
+                    req.reply.send(Ok(Recognition::text("ok"))).unwrap();
+                }
+            }
+            groups
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [dir.path().join("p.wav"), dir.path().join("n.wav")];
+        for (path, value) in paths.iter().zip([1, -1]) {
+            std::fs::write(
+                path,
+                chunk(vec![value; 5 * SAMPLE_RATE as usize]).wav_bytes(),
+            )
+            .unwrap();
+        }
+        let window = Duration::from_secs(1);
+        let engine = ChunkedTranscriber::new(
+            FixedWindows::new(window).unwrap(),
+            recognizer,
+            ChunkOptions {
+                max_chunk: window,
+                max_in_flight,
+                padding: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (a, b) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                engine.transcribe(&paths[0], &NoProgress),
+                engine.transcribe(&paths[1], &NoProgress)
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((a.unwrap().len(), b.unwrap().len()), (5, 5));
+        drop(engine);
+        let mut groups = worker.await.unwrap();
+        groups.sort();
+        groups
+    }
+
+    #[tokio::test]
     async fn prepares_the_next_batch_before_the_current_batch_finishes() {
         let (mut recognizer, _) = fake_recognizer();
         recognizer.batch_size = 4;
         let (sender, mut receiver) = mpsc::channel(4);
-        recognizer.requests = sender;
+        recognizer.requests = Queue::Dynamic(sender);
         let worker = tokio::spawn(async move {
             let mut requests = Vec::new();
             // Hold the first four answers until the next four requests arrive.
@@ -652,7 +1018,7 @@ mod tests {
     async fn cancelling_a_request_waiting_for_capacity_does_not_block_the_queue() {
         let (mut recognizer, _) = fake_recognizer();
         let (sender, mut receiver) = mpsc::channel(1);
-        recognizer.requests = sender;
+        recognizer.requests = Queue::Dynamic(sender);
         let audio = chunk(vec![1; MIN_SAMPLES]);
         let mut first = Box::pin(recognizer.recognize(&audio));
         assert!(
@@ -697,7 +1063,7 @@ mod tests {
         PCM_CONVERSIONS.set(0);
         let (mut recognizer, _) = fake_recognizer();
         let (sender, _receiver) = mpsc::channel(1);
-        recognizer.requests = sender;
+        recognizer.requests = Queue::Dynamic(sender);
         let audio = chunk(vec![1; MIN_SAMPLES]);
         let mut queued = Box::pin(recognizer.recognize(&audio));
         let mut waiting = Box::pin(recognizer.recognize(&audio));
@@ -724,7 +1090,7 @@ mod tests {
             error.downcast_ref::<CohereError>(),
             Some(CohereError::WorkerStopped)
         ));
-        assert!(recognizer.requests.is_closed());
+        assert!(matches!(recognizer.requests, Queue::Dynamic(sender) if sender.is_closed()));
     }
 
     #[tokio::test]
@@ -826,13 +1192,169 @@ mod tests {
         worker.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn v1_word_timings_fail_before_download() {
+        let error = CohereRecognizer::load_with_word_timings(CohereConfig::default(), |_| {
+            panic!("should not download V1");
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, CohereError::Config(message) if message.contains("word timings")));
+    }
+
     #[test]
-    fn empty_text_has_no_utterance_and_nonempty_text_has_no_words() {
-        assert_eq!(recognition(" \n ").utterances, []);
-        let result = recognition(" مرحبا بالعالم. ");
+    fn empty_text_has_no_utterance_and_unaligned_text_has_no_words() {
+        let plain = |text: &str| Transcript {
+            text: text.into(),
+            ..Default::default()
+        };
+        assert_eq!(recognition(plain(" \n ")).utterances, []);
+        let result = recognition(plain(" مرحبا بالعالم. "));
         assert_eq!(result.utterances.len(), 1);
         assert_eq!(result.utterances[0].text, "مرحبا بالعالم.");
         assert_eq!(result.utterances[0].words, []);
+    }
+
+    #[test]
+    fn padded_edge_words_keep_a_nonempty_cue_after_removing_padding() {
+        let chunk = AudioChunk {
+            index: 3,
+            start: 20.0,
+            end: 22.0,
+            lead_in: 0.5,
+            samples: vec![],
+        };
+        let word = |start, end| Word {
+            start,
+            end,
+            text: "كلمة".into(),
+            confidence: None,
+        };
+        let mut words = [
+            word(0.32, 0.47),
+            word(0.48, 0.77),
+            word(1.1, 1.3),
+            word(2.2, 2.6),
+            word(2.6, 2.8),
+        ];
+        fit_edge_words(&mut words, &chunk);
+        assert_eq!(words[0].start, 0.5);
+        assert_eq!(words[1].end, 0.77);
+        assert_eq!(words[2], word(1.1, 1.3));
+        assert_eq!(words[3].start, 2.2);
+        assert_eq!(words[4].end, 2.5);
+        assert!(words.iter().all(|w| w.start < w.end));
+        assert!(words.windows(2).all(|pair| pair[0].end <= pair[1].start));
+    }
+
+    #[test]
+    fn replacement_character_survives_only_on_an_otherwise_matching_alignment() {
+        let aligned = |text: &str| {
+            recognition(Transcript {
+                text: text.into(),
+                words: ["يرْجِنْ", "الْفِرْجِنْ"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, word)| transcribe_cpp::Word {
+                        text: word.into(),
+                        t0_ms: i as i64 * 100,
+                        t1_ms: i as i64 * 100 + 90,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        let result = aligned("�يرْجِنْ الْفِرْجِنْ");
+        let words = &result.utterances[0].words;
+        assert_eq!(words[0].text, "�يرْجِنْ");
+        assert_eq!(words[0].end, 0.09);
+        let mismatch = aligned("�يرْجِنْ شيء");
+        assert_eq!(mismatch.utterances[0].words[0].text, "يرْجِنْ");
+    }
+
+    #[test]
+    fn standalone_marks_keep_text_without_inventing_times() {
+        let original = "كَتَا كَرْ َ الْ َا";
+        let transcript = Transcript {
+            text: original.into(),
+            words: ["كَتَا", "كَرْ", "الْ", "َا"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, word)| transcribe_cpp::Word {
+                    text: word.into(),
+                    t0_ms: i as i64 * 100,
+                    t1_ms: i as i64 * 100 + 90,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let result = recognition(transcript);
+        let u = &result.utterances[0];
+        assert_eq!(u.words.len(), 4);
+        assert_eq!(
+            u.words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            original
+        );
+        assert_eq!(u.words[1].end, 0.19);
+    }
+
+    #[test]
+    fn complete_and_partial_results_keep_chunk_relative_word_timings() {
+        let word = |text: &str, t0_ms, t1_ms| transcribe_cpp::Word {
+            text: text.into(),
+            t0_ms,
+            t1_ms,
+            ..Default::default()
+        };
+        let transcript = Transcript {
+            text: " قال الشيخ. ".into(),
+            words: vec![
+                word("", 0, 50),
+                word("قال", 125, 500),
+                word("الشيخ.", 540, 930),
+                word("invalid", -1, -1),
+                word("invalid", 970, 940),
+            ],
+            ..Default::default()
+        };
+        let repeated = transcribe_cpp::Error::OutputRepetition {
+            message: "loop".into(),
+            partial: Some(Box::new(transcript.clone())),
+        };
+        let truncated = transcribe_cpp::Error::OutputTruncated {
+            message: "budget".into(),
+            partial: Some(Box::new(transcript.clone())),
+        };
+        for result in [Ok(transcript), Err(repeated), Err(truncated)] {
+            let recognition = outcome(result, (7, 20.0, 21.0)).unwrap();
+            let [utterance] = recognition.utterances.as_slice() else {
+                panic!("expected one utterance");
+            };
+            assert_eq!(utterance.text, "قال الشيخ.");
+            assert_eq!(
+                utterance.words,
+                [
+                    Word {
+                        text: "قال".into(),
+                        start: 0.125,
+                        end: 0.5,
+                        confidence: None
+                    },
+                    Word {
+                        text: "الشيخ.".into(),
+                        start: 0.54,
+                        end: 0.93,
+                        confidence: None
+                    },
+                ]
+            );
+        }
     }
 
     #[test]

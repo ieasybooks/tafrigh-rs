@@ -34,6 +34,15 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
         }
     }
 
+    if objects
+        .last()
+        .is_some_and(|v| v["type"] == "PARTIAL_TRANSCRIPTION" || v["is_final"] == false)
+    {
+        return Err(WitError::InvalidResponse(
+            "stream ended before a final transcription".into(),
+        ));
+    }
+
     // Prefer typed final transcriptions (one per utterance). On /speech this skips the
     // FINAL_UNDERSTANDING object, which repeats the text. Fall back to `is_final` objects, then
     // to the last object (legacy single-object responses).
@@ -47,7 +56,11 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
             .filter(|o| o.get("is_final").and_then(Value::as_bool) == Some(true))
             .collect();
         if finals.is_empty() {
-            objects.last().into_iter().collect()
+            objects
+                .last()
+                .filter(|v| v.get("type").is_none() && v.get("is_final").is_none())
+                .into_iter()
+                .collect()
         } else {
             finals
         }
@@ -138,6 +151,17 @@ mod tests {
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].text, "hi there");
         assert_eq!(legacy[0].words, []);
+    }
+
+    #[test]
+    fn unfinished_streams_are_retryable() {
+        for body in [
+            r#"{"type":"PARTIAL_TRANSCRIPTION","text":"unfinished"}"#,
+            r#"{"text":"a","is_final":true}{"text":"b","is_final":false}"#,
+            r#"{"type":"FINAL_TRANSCRIPTION","text":"a"}{"type":"PARTIAL_TRANSCRIPTION","text":"b"}"#,
+        ] {
+            assert!(parse(body.as_bytes()).unwrap_err().is_retryable());
+        }
     }
 
     #[test]

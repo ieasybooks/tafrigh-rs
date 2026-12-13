@@ -286,7 +286,13 @@ fn write_vtt<'a>(
             "{} --> {}\n{}\n",
             vtt_timestamp(start),
             vtt_timestamp(end),
-            text
+            text.split(['\n', '\r'])
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
         )?;
     }
     Ok(())
@@ -310,7 +316,7 @@ fn vtt_timestamp(seconds: f64) -> String {
 
 /// Hours, minutes, seconds and milliseconds in `seconds`, rounded to the millisecond.
 fn clock(seconds: f64) -> (u64, u64, u64, u64) {
-    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let total_ms = crate::types::timestamp_millis(seconds);
     (
         total_ms / 3_600_000,
         total_ms / 60_000 % 60,
@@ -327,6 +333,13 @@ mod tests {
         let mut out = Vec::new();
         format.write(segments, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn vtt_quotes_literal_cue_text() {
+        let cue = Segment::new(0., 3., "a --> b & <tag>\n\nnext");
+        let s = render(BuiltinFormat::Vtt, &[cue]);
+        assert!(s.contains("a --&gt; b &amp; &lt;tag&gt;\nnext"), "{s}");
     }
 
     #[test]

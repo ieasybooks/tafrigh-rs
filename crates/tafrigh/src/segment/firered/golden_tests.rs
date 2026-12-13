@@ -165,8 +165,9 @@ fn sessions_match_both_chunk_policies_and_preserve_retained_audio() {
                     got = got
                         .into_iter()
                         .filter_map(|span| merger.push(span))
+                        .map(|group| group.span)
                         .collect();
-                    got.extend(merger.finish());
+                    got.extend(merger.finish().map(|group| group.span));
                 }
                 assert_eq!(got, expected, "{} {key} block {block_size}", case["name"]);
                 let before = got.len();

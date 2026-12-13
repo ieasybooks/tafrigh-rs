@@ -61,15 +61,16 @@ const CAPTIONS_ONLY: [&str; 4] = [
     "--quiet",
 ];
 
+fn youtube_url(url: Option<&str>) -> Result<&str> {
+    url.filter(|value| is_youtube_url(value))
+        .ok_or_else(|| Error::Source("the youtube transcriber requires YouTube URLs".into()))
+}
+
 #[async_trait]
 impl CaptionProvider for YoutubeCaptions {
     /// Resolves [YouTube](https://www.youtube.com) videos, playlists and channels without requiring audio formats.
     async fn resolve(&self, url: &str, ytdlp: &YtDlp) -> Result<Vec<MediaItem>> {
-        if !captions::is_youtube_url(url) {
-            return Err(Error::Source(
-                "the youtube transcriber requires YouTube URLs".into(),
-            ));
-        }
+        let url = youtube_url(Some(url))?;
         let resolve = [
             "--flat-playlist",
             "--dump-single-json",
@@ -88,16 +89,10 @@ impl CaptionProvider for YoutubeCaptions {
     /// Audio is never downloaded. Temporary caption files are removed after parsing.
     async fn fetch(&self, item: &MediaItem, ytdlp: &YtDlp) -> Result<Vec<Segment>> {
         let language = self.language.as_str();
-        let Media::Remote { url } = &item.media else {
-            return Err(Error::Source(
-                "the youtube transcriber requires YouTube URLs".into(),
-            ));
-        };
-        if !captions::is_youtube_url(url) {
-            return Err(Error::Source(
-                "the youtube transcriber requires YouTube URLs".into(),
-            ));
-        }
+        let url = youtube_url(match &item.media {
+            Media::Remote { url } => Some(url.as_str()),
+            Media::File(_) => None,
+        })?;
         let dump_info = [
             "--no-playlist",
             "--dump-single-json",

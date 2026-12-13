@@ -87,7 +87,7 @@ pub enum TranscribeEvent {
 /// Identifies a media item in pipeline events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemInfo {
-    /// Output file stem, unique within a run.
+    /// Progress identifier unique within the run. The destination may have a different stem.
     pub id: Arc<str>,
     /// Human-readable name, e.g. a video title or file name.
     pub title: Option<Arc<str>>,

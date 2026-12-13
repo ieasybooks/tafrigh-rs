@@ -11,6 +11,8 @@ extern crate transcribe_cpp as _;
 
 /// Raw bindings to the bundled llama.cpp and mtmd, using transcribe.cpp's ggml headers.
 #[allow(
+    // bindgen copies URLs verbatim from the upstream C headers.
+    rustdoc::bare_urls,
     non_upper_case_globals,
     non_camel_case_types,
     non_snake_case,

@@ -44,11 +44,12 @@ fn cuda_libraries(output: &std::path::Path) {
         .status()
         .expect("CMake is required to locate the CUDA toolkit libraries");
     assert!(status.success(), "could not locate CUDA toolkit libraries");
-    let libraries = std::fs::read_to_string(directory.join("cuda-libraries.txt")).unwrap();
-    for line in libraries.lines() {
+    let directories = std::fs::read_to_string(directory.join("cuda-directories.txt")).unwrap();
+    for line in directories.lines() {
         println!("cargo:rustc-link-search=native={line}");
     }
-    for library in ["cudart", "cublas", "cublasLt", "cuda"] {
+    let libraries = std::fs::read_to_string(directory.join("cuda-libraries.txt")).unwrap();
+    for library in libraries.lines() {
         println!("cargo:rustc-link-lib=dylib={library}");
     }
 }

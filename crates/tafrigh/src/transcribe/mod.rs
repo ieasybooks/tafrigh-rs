@@ -22,6 +22,9 @@ use crate::{BoxError, Result, Segment, Word};
 pub trait Transcriber: Send + Sync {
     /// Transcribes `media`, reporting progress along the way. Segments are in time order.
     ///
+    /// Report [`TranscribeEvent::ChunkSkipped`] for each chunk that failed without
+    /// aborting the file so the pipeline can mark its outputs incomplete.
+    ///
     /// The pipeline starts decoding the next item when this reports
     /// [`TranscribeEvent::Segmented`], so an implementation that never reports it processes
     /// items one at a time.
@@ -52,6 +55,21 @@ pub trait ChunkRecognizer: Send + Sync {
     /// Recognizes `chunk`. Word times in the result are relative to the start of
     /// `chunk.samples` (padding included). Implementations handle their own retries.
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError>;
+
+    /// Group this many consecutive chunks per recording. None lets the recognizer
+    /// schedule independent requests. A final group can be smaller.
+    fn fixed_batch_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// One answer per input in order. Called for grouped requests.
+    async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
+        let mut results = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            results.push(self.recognize(chunk).await);
+        }
+        results
+    }
 
     /// Whether recognitions carry word timings, as required for gap resends.
     fn word_timings(&self) -> bool {
@@ -126,6 +144,13 @@ impl<T: CaptionProvider + ?Sized> CaptionProvider for std::sync::Arc<T> {
 impl<T: ChunkRecognizer + ?Sized> ChunkRecognizer for std::sync::Arc<T> {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         (**self).recognize(chunk).await
+    }
+
+    fn fixed_batch_size(&self) -> Option<usize> {
+        (**self).fixed_batch_size()
+    }
+    async fn recognize_batch(&self, chunks: &[&AudioChunk]) -> Vec<Result<Recognition, BoxError>> {
+        (**self).recognize_batch(chunks).await
     }
 
     fn word_timings(&self) -> bool {

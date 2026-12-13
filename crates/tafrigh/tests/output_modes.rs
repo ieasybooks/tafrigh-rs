@@ -208,7 +208,7 @@ printf '%s\n' "$dir/actual-name.wav"
         assert_eq!(transcriber.0.load(Ordering::SeqCst), 2);
     }
 
-    // A colliding progress/output name must not change yt-dlp's cache lookup ID.
+    // An unrelated file with the same ID must never be sent for recognition.
     media(&root, "cache/remote.wav");
     let report = Tafrigh::builder(CountingTranscriber::default())
         .output(writer())
@@ -226,5 +226,5 @@ printf '%s\n' "$dir/actual-name.wav"
         .unwrap();
     assert_eq!(report.failures(), 0);
     assert!(root.join("cached-output/remote-2.srt").is_file());
-    assert!(!root.join("cache/custom").exists());
+    assert!(root.join("cache/custom/actual-name.wav").is_file());
 }

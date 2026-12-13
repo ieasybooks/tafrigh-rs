@@ -92,7 +92,19 @@ fn adapt_bindings(directory: &Path) -> Result<()> {
             adapt_bindings(&path)?;
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             let text = fs::read_to_string(&path)?;
-            fs::write(path, text.replace("llama_cpp_sys_2::", "crate::sys::"))?;
+            // Some upstream rustdoc links point at private fields or removed APIs.
+            let mut text = text
+                .replace("llama_cpp_sys_2::", "crate::sys::")
+                .replace("[`fit_params`](Self::fit_params)", "`fit_params`");
+            for name in [
+                "Self::kv_cache_update",
+                "StateSeqError::SizeMismatch",
+                "self.llama_batch.n_tokens",
+                "seq_ids.len()",
+            ] {
+                text = text.replace(&format!("[`{name}`]"), &format!("`{name}`"));
+            }
+            fs::write(path, text)?;
         }
     }
     Ok(())

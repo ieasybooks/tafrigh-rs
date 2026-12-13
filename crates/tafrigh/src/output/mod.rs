@@ -5,7 +5,9 @@ mod format;
 mod layout;
 mod sample;
 
-use std::io::Write;
+use crate::files::{stage, write_atomic};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use compact::compact;
 pub use format::{BuiltinFormat, Format};
 pub use layout::OutputMode;
 pub(crate) use layout::{Layout, Target, unique_name};
-pub(crate) use sample::{SampleReservoir, SampleRow, write_sample};
+pub(crate) use sample::{SampleReservoir, SampleRow};
 
 use crate::{Error, Result, Segment};
 
@@ -92,19 +94,52 @@ impl OutputWriter {
     /// True when all outputs for `id` already exist in `dir`.
     pub fn exists(&self, dir: &Path, id: &str) -> bool {
         let outputs = self.outputs(dir, id);
-        !outputs.is_empty() && outputs.iter().all(|path| path.is_file())
+        !outputs.is_empty()
+            && outputs
+                .iter()
+                .all(|path| path.is_file() && matches!(incomplete(path).try_exists(), Ok(false)))
     }
 
     /// Writes every format for `id` into `dir`, each file atomically.
     pub fn write(&self, dir: &Path, id: &str, segments: &[Segment]) -> Result<Written> {
+        self.write_result(dir, id, segments, true)
+    }
+    pub(crate) fn write_result(
+        &self,
+        dir: &Path,
+        id: &str,
+        segments: &[Segment],
+        complete: bool,
+    ) -> Result<Written> {
         std::fs::create_dir_all(dir)
             .map_err(|err| Error::io(format!("creating {}", dir.display()), err))?;
         let compacted = compact(segments, self.min_words);
-        let mut files = Vec::new();
-        for (path, format, uncompacted) in self.targets(dir, id) {
+        let targets: Vec<_> = self.targets(dir, id).collect();
+        // Preserve the requested writes, but create and remove each marker only once.
+        let markers: BTreeSet<_> = targets
+            .iter()
+            .map(|(path, _, _)| incomplete(path))
+            .collect();
+        for marker in &markers {
+            write_atomic(marker, |_| Ok(()))?;
+        }
+        let mut staged = Vec::with_capacity(targets.len());
+        for (path, format, uncompacted) in targets {
             let content = if uncompacted { segments } else { &compacted };
-            write_atomic(&path, |out| format.write(content, out))?;
+            let temp = stage(&path, |out| format.write(content, out))?;
+            staged.push((path, temp));
+        }
+        let mut files = Vec::with_capacity(staged.len());
+        for (path, temp) in staged {
+            temp.persist(&path)
+                .map_err(|e| Error::io(format!("writing {}", path.display()), e.error))?;
             files.push(path);
+        }
+        if complete {
+            for marker in markers {
+                std::fs::remove_file(&marker)
+                    .map_err(|e| Error::io(format!("finishing {}", marker.display()), e))?;
+            }
         }
         Ok(Written {
             files,
@@ -137,37 +172,65 @@ impl OutputWriter {
     }
 }
 
-/// The temporary file [`write_atomic`] writes before renaming it to `path`.
-fn tmp_path(path: &Path) -> PathBuf {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    tmp.into()
-}
-
-/// Writes through a temporary file and renames it, so readers never see partial files.
-fn write_atomic(
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
-) -> Result<()> {
-    let tmp = tmp_path(path);
-    let result = (|| {
-        let file = std::fs::File::create(&tmp)?;
-        let mut out = std::io::BufWriter::new(file);
-        write(&mut out)?;
-        out.into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?
-            .sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    result.map_err(|err| {
-        let _ = std::fs::remove_file(&tmp);
-        Error::io(format!("writing {}", path.display()), err)
-    })
+// Keep the marker name short even for targets near the filesystem name limit.
+fn incomplete(path: &Path) -> PathBuf {
+    let digest = Sha256::digest(path.file_name().unwrap_or_default().as_encoded_bytes());
+    path.with_file_name(format!(
+        ".tafrigh-{}.incomplete",
+        crate::files::hex(&digest)
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn failed_update_requires_retry() {
+        #[derive(Debug)]
+        struct Broken;
+        impl Format for Broken {
+            fn extension(&self) -> &'static str {
+                "srt"
+            }
+            fn write(&self, _: &[Segment], _: &mut dyn Write) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let ok = OutputWriter::new().formats([BuiltinFormat::Txt, BuiltinFormat::Srt]);
+        ok.write(path, "talk", &[Segment::new(0., 1., "old")])
+            .unwrap();
+        let broken: Arc<dyn Format> = Arc::new(Broken);
+        let writer = OutputWriter::new().formats([BuiltinFormat::Txt.into(), broken]);
+        assert!(
+            writer
+                .write(path, "talk", &[Segment::new(0., 1., "new")])
+                .is_err()
+        );
+        assert!(!ok.exists(path, "talk"));
+        assert_eq!(
+            std::fs::read_to_string(path.join("talk.txt")).unwrap(),
+            "old\n"
+        );
+        ok.write(path, "talk", &[Segment::new(0., 1., "new")])
+            .unwrap();
+        assert!(ok.exists(path, "talk"));
+    }
+
+    #[test]
+    fn preserve_foreign_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("x.txt.tmp");
+        std::fs::write(&draft, "draft").unwrap();
+        OutputWriter::new()
+            .formats([BuiltinFormat::Txt])
+            .write(dir.path(), "x", &[Segment::new(0., 1., "new")])
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(draft).unwrap(), "draft");
+    }
 
     #[test]
     fn writes_every_target_atomically() {

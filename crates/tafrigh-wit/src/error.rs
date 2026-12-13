@@ -68,19 +68,17 @@ impl WitError {
 
     /// Whether retrying the same request may succeed.
     pub fn is_retryable(&self) -> bool {
-        match self {
-            Self::Request(_) | Self::InvalidResponse(_) => true,
-            // Wit sometimes reports a dropped upload as a missing body.
-            Self::Status {
-                status: 400, body, ..
-            } => body_code(body).as_deref() == Some("no-body"),
-            Self::Status { status, .. } => matches!(status, 408 | 425 | 429 | 500..=599),
-            Self::Api { code, .. } => {
-                let code = code.to_ascii_lowercase();
-                code.contains("rate") || code.contains("timeout") || code.contains("unavailable")
+        self.is_overload()
+            || self.is_rate_limited()
+            || match self {
+                Self::InvalidResponse(_) | Self::Status { status: 425, .. } => true,
+                // Wit sometimes reports a dropped upload as a missing body. The `code` field
+                // of a JSON error body distinguishes this case from a permanent client error.
+                Self::Status {
+                    status: 400, body, ..
+                } => body_field(body, "code").as_deref() == Some("no-body"),
+                _ => false,
             }
-            Self::Config(_) | Self::Client(_) | Self::Encode(_) | Self::Language(_) => false,
-        }
     }
 
     /// Delay the server asked for before retrying, if any.
@@ -123,11 +121,6 @@ impl WitError {
         };
         message.is_some_and(|message| message.contains("for your account"))
     }
-}
-
-/// The `code` field of a JSON error body.
-fn body_code(body: &str) -> Option<String> {
-    body_field(body, "code")
 }
 
 /// A string field of a JSON error body.

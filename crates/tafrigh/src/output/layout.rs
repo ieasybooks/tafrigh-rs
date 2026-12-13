@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use super::{OutputWriter, tmp_path};
+use super::OutputWriter;
 use crate::source::{Input, Media, MediaItem};
 use crate::{Error, Result};
 
@@ -131,11 +131,23 @@ impl Layout {
         Ok(dir)
     }
 
+    pub fn protect_input(&mut self, path: &Path) -> Result<()> {
+        if let Some(name) = path.file_name() {
+            self.reserved
+                .insert(path_key(&normalize_dir(parent(path))?.join(name)));
+        }
+        if let Ok(real) = path.canonicalize() {
+            self.reserved.insert(path_key(&real));
+        }
+        Ok(())
+    }
+
     pub fn plan(&mut self, item: &MediaItem, dir: &Path) -> Result<Target> {
         self.reserve(dir, &item.id)
     }
 
     pub fn downloaded(&mut self, path: &Path) -> Result<Target> {
+        self.protect_input(path)?;
         let dir = self.require_directory(parent(path))?;
         let name = path
             .file_stem()
@@ -148,12 +160,7 @@ impl Layout {
     fn reserve(&mut self, dir: &Path, name: &str) -> Result<Target> {
         let dir = normalize_dir(dir)?;
         let writer = &self.writer;
-        // Atomic writes need temporary files as well as their final destinations.
-        let files = |name: &str| {
-            let outputs = writer.outputs(&dir, name);
-            let temporary: Vec<_> = outputs.iter().map(|path| tmp_path(path)).collect();
-            outputs.into_iter().chain(temporary).collect::<Vec<_>>()
-        };
+        let files = |name: &str| writer.outputs(&dir, name);
         let name = unique_name(name, |candidate| {
             files(candidate).iter().all(|path| self.is_free(path))
         });

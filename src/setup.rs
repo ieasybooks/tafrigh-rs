@@ -14,13 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::bail;
-use tafrigh::ChunkOptions;
 use tafrigh::audio::{Decoder, Padding};
 use tafrigh::output::{BuiltinFormat, OutputMode, OutputWriter};
 use tafrigh::segment::firered::{FireRedConfig, FireRedSegmenter};
 use tafrigh::segment::silero::{SileroConfig, SileroSegmenter};
 use tafrigh::segment::{FixedWindows, Segmenter};
 use tafrigh::source::{Input, YtDlp};
+use tafrigh::{ChunkOptions, ChunkRecognizer, ChunkedTranscriber};
 #[cfg(feature = "cohere")]
 use tafrigh_cohere::{CohereConfig, Language, MAX_BATCH_SIZE, ModelSource, ModelVariant};
 use tafrigh_wit::{AudioFormat, Endpoint, WitConfig};
@@ -70,15 +70,24 @@ pub struct AudioRun {
 /// How audio backends decode, segment and chunk recordings.
 pub struct Audio {
     pub decoder: Decoder,
-    pub segmenter: SegmenterConfig,
+    vad: cli::Vad,
+    threshold: f32,
+    min_speech: Duration,
+    min_silence: Duration,
+    speech_pad: Duration,
     pub chunks: ChunkOptions,
+    #[cfg(feature = "cohere")]
+    default_window: bool,
 }
 
 /// The recognizer of an audio backend, with its settings.
 pub enum Recognizer {
     Wit(WitConfig),
     #[cfg(feature = "cohere")]
-    Cohere(CohereConfig),
+    Cohere {
+        config: CohereConfig,
+        word_timings: bool,
+    },
     #[cfg(feature = "audar")]
     Audar(tafrigh_audar::AudarConfig),
     #[cfg(feature = "tinyasr")]
@@ -87,14 +96,14 @@ pub enum Recognizer {
 
 /// The segmenter `--vad` selects, configured. Built when the run starts, because loading
 /// the speech models takes a moment.
-pub enum SegmenterConfig {
+enum SegmenterConfig {
     Silero(SileroConfig),
     FireRed(FireRedConfig),
     FixedWindows(Duration),
 }
 
 impl SegmenterConfig {
-    pub fn build(self) -> tafrigh::Result<Arc<dyn Segmenter>> {
+    fn build(self) -> tafrigh::Result<Arc<dyn Segmenter>> {
         Ok(match self {
             Self::Silero(config) => Arc::new(SileroSegmenter::new(config)?),
             Self::FireRed(config) => Arc::new(FireRedSegmenter::new(config)?),
@@ -143,7 +152,7 @@ use Transcriber::{Audar, Cohere, Tinyasr, Wit, Youtube};
 const AUDIO: &[Transcriber] = &[Wit, Cohere, Audar, Tinyasr];
 
 /// Transcribers whose results carry word timings.
-const WORD_TIMINGS: &[Transcriber] = &[Wit, Tinyasr, Youtube];
+const WORD_TIMINGS: &[Transcriber] = &[Wit, Cohere, Tinyasr, Youtube];
 
 /// Options only some transcribers use, with the transcribers that use them. Typing one for any
 /// other transcriber is an error.
@@ -177,6 +186,7 @@ const USED_BY: &[(&str, &[Transcriber])] = &[
     ("--threads", &[Cohere, Audar, Tinyasr]),
     ("--model-dir", &[Cohere, Audar, Tinyasr]),
     ("--cohere-batch-size", &[Cohere]),
+    ("--cohere-fixed-batches", &[Cohere]),
     ("--audar-mmproj", &[Audar]),
 ];
 
@@ -196,12 +206,9 @@ fn check_backend_options(transcriber: Transcriber, typed: &Typed) -> Result<(), 
 impl Run {
     fn new(args: &Args, typed: &Typed) -> Result<Self, ValidationError> {
         check_backend_options(args.transcriber, typed)?;
+        let formats = args.output.formats()?;
         if !WORD_TIMINGS.contains(&args.transcriber)
-            && let Some(format) = args
-                .output
-                .formats()?
-                .into_iter()
-                .find(|format| format.is_word_level())
+            && let Some(format) = formats.iter().find(|format| format.is_word_level())
         {
             return Err(ValidationError::field("--format")
                 .value(format.to_string())
@@ -211,7 +218,10 @@ impl Run {
                 )));
         }
         let output_mode = args.output.mode()?;
-        let output = args.output.writer()?;
+        let output = OutputWriter::new()
+            .formats(formats)
+            .min_words(args.output.min_words)
+            .keep_uncompacted(args.output.keep_uncompacted);
         let ytdlp = args
             .tools
             .ytdlp(output_mode.dir().unwrap_or(Path::new(".")))?;
@@ -219,7 +229,7 @@ impl Run {
         let backend = match args.transcriber {
             Wit => audio(wit(args, typed)?),
             #[cfg(feature = "cohere")]
-            Cohere => audio(cohere(args, typed)?),
+            Cohere => audio(cohere(args, typed, output.needs_words())?),
             #[cfg(not(feature = "cohere"))]
             Cohere => return Err(not_built(Cohere, "Cohere", " or use a release archive")),
             #[cfg(feature = "audar")]
@@ -357,23 +367,6 @@ impl Audio {
             (Some(dbfs), false) => Some(Padding::white_noise(pad, dbfs)),
             (None, false) => Some(Padding::silence(pad)),
         };
-        let segmenter = match segmentation.vad {
-            cli::Vad::Silero => SegmenterConfig::Silero(SileroConfig {
-                threshold,
-                min_speech: Duration::from_millis(segmentation.min_speech_ms.into()),
-                max_speech: max_chunk,
-                min_silence: Duration::from_millis(segmentation.min_silence_ms.into()),
-                speech_pad: Duration::from_millis(segmentation.speech_pad_ms.into()),
-            }),
-            cli::Vad::Firered => SegmenterConfig::FireRed(FireRedConfig {
-                threshold,
-                min_speech: Duration::from_millis(segmentation.min_speech_ms.into()),
-                max_speech: max_chunk,
-                min_silence: Duration::from_millis(segmentation.min_silence_ms.into()),
-                speech_pad: Duration::from_millis(segmentation.speech_pad_ms.into()),
-            }),
-            cli::Vad::None => SegmenterConfig::FixedWindows(max_chunk),
-        };
         let chunks = ChunkOptions {
             max_chunk,
             merge,
@@ -383,10 +376,67 @@ impl Audio {
             resend_gaps: None,
         };
         Ok(Self {
+            #[cfg(feature = "cohere")]
+            default_window: segmentation.max_chunk.is_none(),
             decoder: args.tools.decoder(),
-            segmenter,
+            vad: segmentation.vad,
+            threshold,
+            min_speech: Duration::from_millis(segmentation.min_speech_ms.into()),
+            min_silence: Duration::from_millis(segmentation.min_silence_ms.into()),
+            speech_pad: Duration::from_millis(segmentation.speech_pad_ms.into()),
             chunks,
         })
+    }
+
+    #[cfg(feature = "cohere")]
+    pub fn for_cohere(mut self, v2: bool) -> Self {
+        if self.default_window {
+            let window = if v2 {
+                COHERE_V2_CHUNKING
+            } else {
+                COHERE_CHUNKING
+            };
+            self.chunks.max_chunk = Duration::from_secs_f64(window.max_chunk);
+        }
+        self
+    }
+
+    /// Some local models only reveal the appropriate chunk length when loaded.
+    /// Use the final limit for both segmentation and recognition.
+    fn segmenter(&self) -> SegmenterConfig {
+        let Self {
+            threshold,
+            min_speech,
+            min_silence,
+            speech_pad,
+            ..
+        } = *self;
+        let max_speech = self.chunks.max_chunk;
+        match self.vad {
+            cli::Vad::Silero => SegmenterConfig::Silero(SileroConfig {
+                threshold,
+                min_speech,
+                max_speech,
+                min_silence,
+                speech_pad,
+            }),
+            cli::Vad::Firered => SegmenterConfig::FireRed(FireRedConfig {
+                threshold,
+                min_speech,
+                max_speech,
+                min_silence,
+                speech_pad,
+            }),
+            cli::Vad::None => SegmenterConfig::FixedWindows(max_speech),
+        }
+    }
+
+    pub fn transcriber(
+        self,
+        recognizer: impl ChunkRecognizer + 'static,
+    ) -> tafrigh::Result<ChunkedTranscriber> {
+        let segmenter = self.segmenter().build()?;
+        Ok(ChunkedTranscriber::new(segmenter, recognizer, self.chunks)?.with_decoder(self.decoder))
     }
 
     /// Fails when a chunk plus padding, in the whole samples sent, exceeds the recognizer's
@@ -424,18 +474,31 @@ fn wit(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
 
 /// The Cohere backend.
 #[cfg(feature = "cohere")]
-fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
+fn cohere(args: &Args, typed: &Typed, word_timings: bool) -> Result<AudioRun, ValidationError> {
     let models = &args.models;
     let model = match model_choice(models, &ModelVariant::ALL.map(ModelVariant::name))? {
         ModelChoice::Variant(variant) => ModelSource::Variant(variant),
         ModelChoice::File(path) => ModelSource::Local(path),
     };
-    // A local file's model is only known once loaded; it gets V1's chunking.
+    // A local file gets its architecture-specific default once loaded.
     let chunking = match &model {
+        ModelSource::Local(_) => COHERE_V2_CHUNKING,
         ModelSource::Variant(variant) if variant.is_v2() => COHERE_V2_CHUNKING,
-        _ => COHERE_CHUNKING,
+        ModelSource::Variant(_) if word_timings => {
+            return Err(ValidationError::field("--model")
+                .reason("word timings require Cohere Transcribe 2.0 or 2.0 Nano (e.g. v2-q8_0 or v2-nano-q4_k_m)"));
+        }
+        ModelSource::Variant(_) => COHERE_CHUNKING,
     };
-    let audio = Audio::new(args, typed, chunking)?;
+    let mut audio = Audio::new(args, typed, chunking)?;
+    if models.cohere_fixed_batches {
+        if typed.contains("vad") && !matches!(args.segmentation.vad, cli::Vad::None) {
+            return Err(
+                ValidationError::field("--cohere-fixed-batches").reason("requires --vad none")
+            );
+        }
+        audio.vad = cli::Vad::None;
+    }
     audio.check_limit(tafrigh_cohere::MAX_AUDIO_DURATION, "Cohere")?;
     let language = match args.language.as_deref() {
         None => Language::default(),
@@ -445,6 +508,14 @@ fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
                 .reason("expected ar or en with --transcriber cohere")
         })?,
     };
+    if let ModelSource::Variant(variant) = model
+        && variant.is_tashkeel()
+        && language != Language::Arabic
+    {
+        return Err(ValidationError::field("--language")
+            .value(language.to_string())
+            .reason("NAMAA Tashkeel models only support Arabic (ar)"));
+    }
     if let Some(size) = models.cohere_batch_size
         && !(1..=MAX_BATCH_SIZE).contains(&size)
     {
@@ -458,13 +529,17 @@ fn cohere(args: &Args, typed: &Typed) -> Result<AudioRun, ValidationError> {
     cohere.model_dir.clone_from(&models.model_dir);
     cohere.language = language;
     cohere.device = device;
+    cohere.fixed_batches = models.cohere_fixed_batches;
     if let Some(size) = models.cohere_batch_size {
         cohere.batch_size = size;
     }
     cohere.threads = threads;
     Ok(AudioRun {
         audio,
-        recognizer: Recognizer::Cohere(cohere),
+        recognizer: Recognizer::Cohere {
+            config: cohere,
+            word_timings,
+        },
     })
 }
 
@@ -621,9 +696,7 @@ fn device(models: &cli::Models) -> Result<tafrigh::models::Device, ValidationErr
 /// and the native runtime's limit.
 #[cfg(any(feature = "cohere", feature = "audar", feature = "tinyasr"))]
 fn local_threads(models: &cli::Models) -> Result<usize, ValidationError> {
-    let max_threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
-        .min(tafrigh::models::MAX_THREADS);
+    let max_threads = tafrigh::models::available_threads();
     let threads = models.threads.unwrap_or(0);
     if threads > max_threads {
         return Err(ValidationError::field("--threads").value(threads.to_string()).reason(format!(
@@ -678,14 +751,6 @@ impl Output {
                     .reason("tree-to-tree and flat require --output-dir"))
             }
         }
-    }
-
-    /// The output writer for these options.
-    pub fn writer(&self) -> Result<OutputWriter, ValidationError> {
-        Ok(OutputWriter::new()
-            .formats(self.formats()?)
-            .min_words(self.min_words)
-            .keep_uncompacted(self.keep_uncompacted))
     }
 
     /// Selected formats in order, without duplicates, plus word-level ones with `--words`.
@@ -754,6 +819,11 @@ impl cli::Wit {
         config.api_url.clone_from(&self.api_url);
         config.api_version.clone_from(&self.api_version);
         config.requests_per_second = rate;
+        config.request_interval().map_err(|err| {
+            ValidationError::field("--wit-rps")
+                .value(rate.to_string())
+                .reason(err.to_string())
+        })?;
         config.max_in_flight_per_token = self
             .concurrency
             .unwrap_or_else(|| WitConfig::concurrency_for(rate, request));
@@ -762,6 +832,9 @@ impl cli::Wit {
             .max_audio
             .map(|seconds| duration("--wit-max-audio", seconds, Zero::Invalid))
             .transpose()?;
+        config
+            .validate()
+            .map_err(|e| ValidationError::field("--wit-concurrency").reason(e.to_string()))?;
         Ok(config)
     }
 }
@@ -926,6 +999,32 @@ mod tests {
 
     #[cfg(feature = "cohere")]
     #[test]
+    fn loaded_cohere_window_applies_to_segmentation_and_chunks() {
+        use super::SegmenterConfig;
+
+        for vad in ["none", "silero", "firered"] {
+            let base = ["x.mp3", "--transcriber", "cohere", "--vad", vad];
+            for (flags, v2, seconds) in [
+                (vec![], true, 29),
+                (vec![], false, 30),
+                (vec!["--max-chunk", "17"], true, 17),
+            ] {
+                let audio = audio_run(&[&base[..], &flags].concat())
+                    .audio
+                    .for_cohere(v2);
+                let window = match audio.segmenter() {
+                    SegmenterConfig::Silero(config) => config.max_speech,
+                    SegmenterConfig::FireRed(config) => config.max_speech,
+                    SegmenterConfig::FixedWindows(window) => window,
+                };
+                assert_eq!(window, Duration::from_secs(seconds));
+                assert_eq!(audio.chunks.max_chunk, window);
+            }
+        }
+    }
+
+    #[cfg(feature = "cohere")]
+    #[test]
     fn cohere_merges_speech_up_to_30_seconds_by_default() {
         let cohere = ["x.mp3", "--transcriber", "cohere"];
         assert_eq!(chunking(&cohere), (Duration::from_secs(30), true));
@@ -935,6 +1034,8 @@ mod tests {
         );
         let v2 = [&cohere[..], &["--model", "v2-bf16"]].concat();
         assert_eq!(chunking(&v2), (Duration::from_secs(29), true));
+        let nano = [&cohere[..], &["--model", "v2-nano-q4_k_m"]].concat();
+        assert_eq!(chunking(&nano), (Duration::from_secs(29), true));
         assert_eq!(
             chunking(&[&v2[..], &["--max-chunk", "20"]].concat()),
             (Duration::from_secs(20), true)
@@ -955,6 +1056,34 @@ mod tests {
 
     #[cfg(feature = "cohere")]
     #[test]
+    fn cohere_aligns_only_for_requested_word_formats() {
+        for model in [
+            "v2-q8_0",
+            "v2-nano-q4_k_m",
+            "v2-tashkeel-bf16",
+            "v2-nano-tashkeel-bf16",
+        ] {
+            let base = ["x.mp3", "--transcriber", "cohere", "--model", model];
+            assert_eq!(chunking(&base), (Duration::from_secs(29), true));
+            for (flags, expected) in [
+                (vec![], false),
+                (vec!["-f", "all"], false),
+                (vec!["-f", "srt", "--words", "--no-words"], false),
+                (vec!["-f", "srt", "--words"], true),
+                (vec!["-f", "words-json"], true),
+                (vec!["-f", "txt,words-csv", "--no-words"], true),
+            ] {
+                let run = audio_run(&[&base[..], &flags].concat());
+                let super::Recognizer::Cohere { word_timings, .. } = run.recognizer else {
+                    panic!("expected Cohere");
+                };
+                assert_eq!(word_timings, expected, "{model} {flags:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "cohere")]
+    #[test]
     fn cohere_batch_and_thread_options_reach_the_recognizer() {
         let run = audio_run(&[
             "x.mp3",
@@ -965,7 +1094,7 @@ mod tests {
             "--threads",
             "1",
         ]);
-        let super::Recognizer::Cohere(config) = run.recognizer else {
+        let super::Recognizer::Cohere { config, .. } = run.recognizer else {
             panic!("expected Cohere");
         };
         assert_eq!(config.batch_size, 24);
@@ -977,7 +1106,7 @@ mod tests {
     fn omitted_cohere_knobs_preserve_library_defaults_and_zero_is_automatic() {
         for flags in [vec![], vec!["--threads", "0"]] {
             let run = audio_run(&[vec!["x.mp3", "--transcriber", "cohere"], flags].concat());
-            let super::Recognizer::Cohere(config) = run.recognizer else {
+            let super::Recognizer::Cohere { config, .. } = run.recognizer else {
                 panic!("expected Cohere");
             };
             let defaults = tafrigh_cohere::CohereConfig::default();
@@ -1018,7 +1147,7 @@ mod tests {
             assert!(run.audio.chunks.merge);
             assert!(run.audio.chunks.resend_gaps.is_none());
             assert!(
-                matches!(run.audio.segmenter, super::SegmenterConfig::Silero(config) if (config.threshold - 0.15).abs() < f32::EPSILON)
+                matches!(run.audio.segmenter(), super::SegmenterConfig::Silero(config) if (config.threshold - 0.15).abs() < f32::EPSILON)
             );
         }
         assert_eq!(
@@ -1127,16 +1256,16 @@ mod vad_tests {
 
     #[test]
     fn detector_defaults_are_independent() {
-        let SegmenterConfig::Silero(config) = audio(&[]).segmenter else {
+        let SegmenterConfig::Silero(config) = audio(&[]).segmenter() else {
             panic!("default Silero")
         };
         assert_eq!(config, SileroConfig::default());
-        let SegmenterConfig::FireRed(config) = audio(&["--vad", "firered"]).segmenter else {
+        let SegmenterConfig::FireRed(config) = audio(&["--vad", "firered"]).segmenter() else {
             panic!("FireRed")
         };
         assert_eq!(config, FireRedConfig::default());
         assert!(matches!(
-            audio(&["--vad", "none"]).segmenter,
+            audio(&["--vad", "none"]).segmenter(),
             SegmenterConfig::FixedWindows(_)
         ));
     }
@@ -1158,7 +1287,7 @@ mod vad_tests {
             "12",
             "--merge",
         ]);
-        let SegmenterConfig::FireRed(config) = configured.segmenter else {
+        let SegmenterConfig::FireRed(config) = configured.segmenter() else {
             panic!("FireRed")
         };
         assert_eq!(
@@ -1174,7 +1303,7 @@ mod vad_tests {
         assert!(configured.chunks.merge);
         assert_eq!(configured.chunks.max_chunk, Duration::from_secs(12));
         let SegmenterConfig::Silero(config) =
-            audio(&["--vad", "silero", "--vad-threshold", "0.7"]).segmenter
+            audio(&["--vad", "silero", "--vad-threshold", "0.7"]).segmenter()
         else {
             panic!("Silero")
         };

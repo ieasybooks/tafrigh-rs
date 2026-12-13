@@ -110,6 +110,25 @@ fn removed_language_flags_are_rejected_and_the_old_environment_is_ignored() {
 }
 
 #[test]
+fn unrepresentable_wit_interval_reports_the_rate_option() {
+    let output = command()
+        .env("PATH", "")
+        .args([
+            "recording.mp3",
+            "--transcriber",
+            "wit",
+            "-w",
+            "test",
+            "--wit-rps",
+            "1e-30",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--wit-rps"), "{}", stderr(&output));
+}
+
+#[test]
 fn invalid_arguments_fail_before_tool_setup() {
     for args in [
         vec!["--max-chunk", "0"],
@@ -497,16 +516,24 @@ fn cohere_rejects_unusable_options_before_loading_a_model() {
             "'--resend-gaps': isn't used by --transcriber cohere",
         ),
         (
-            vec!["--no-words"],
-            "'--words': isn't used by --transcriber cohere",
+            vec!["-f", "srt", "--words"],
+            "word timings require Cohere Transcribe 2.0 or 2.0 Nano",
         ),
         (
-            vec!["-f", "srt,words-srt"],
-            "needs word timings, which --transcriber cohere doesn't provide",
+            vec!["--model", "q4_k_m", "-f", "srt,words-srt"],
+            "word timings require Cohere Transcribe 2.0 or 2.0 Nano",
         ),
         (
             vec!["-l", "fr"],
             "expected ar or en with --transcriber cohere",
+        ),
+        (
+            vec!["--model", "v2-tashkeel-bf16", "-l", "en"],
+            "NAMAA Tashkeel models only support Arabic (ar)",
+        ),
+        (
+            vec!["--model", "v2-nano-tashkeel-bf16", "-l", "en"],
+            "NAMAA Tashkeel models only support Arabic (ar)",
         ),
         (vec!["--device", "tpu"], "expected auto, cpu, gpu or gpu:N"),
         (vec!["--device", "gpu:"], "expected auto, cpu, gpu or gpu:N"),
@@ -521,7 +548,7 @@ fn cohere_rejects_unusable_options_before_loading_a_model() {
         ),
         (
             vec!["--model", "missing.gguf"],
-            "expected a variant (bf16, f16, q8_0, q6_k, q5_k_m, q4_k_m, v2-bf16, v2-f16, v2-q8_0, v2-q6_k, v2-q5_k_m, v2-q4_k_m) or an existing .gguf file",
+            "expected a variant (bf16, f16, q8_0, q6_k, q5_k_m, q4_k_m, v2-bf16, v2-f16, v2-q8_0, v2-q6_k, v2-q5_k_m, v2-q4_k_m, v2-nano-bf16, v2-nano-f16, v2-nano-q8_0, v2-nano-q6_k, v2-nano-q5_k_m, v2-nano-q4_k_m, v2-tashkeel-bf16, v2-nano-tashkeel-bf16) or an existing .gguf file",
         ),
         (
             vec!["--max-chunk", "32"],
@@ -1437,4 +1464,131 @@ fn tinyasr_accepts_word_timings_and_its_options_before_tool_checks() {
         );
         assert!(stderr(&output).contains("a required program is unavailable"));
     }
+}
+
+#[cfg(feature = "cohere")]
+#[test]
+fn local_v2_uses_batchable_windows_by_default() {
+    let Some(model) = std::env::var_os("TAFRIGH_TEST_TASHKEEL_NANO_MODEL") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("window.wav");
+    let samples = tafrigh::audio::AudioChunk {
+        index: 0,
+        start: 0.,
+        end: 29.5,
+        lead_in: 0.,
+        samples: vec![0; 472_000],
+    };
+    std::fs::write(&input, samples.wav_bytes()).unwrap();
+    for (flags, count) in [(vec![], 2), (vec!["--max-chunk", "30"], 1)] {
+        let output = command()
+            .arg(&input)
+            .args(["--transcriber", "cohere", "--device", "cpu", "--model"])
+            .arg(&model)
+            .args(["--vad", "none", "-v", "-f", "txt"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && stderr(&output).contains(&format!(": {count} chunk(s)")),
+            "{}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn excessive_concurrency_reports_a_usage_error() {
+    let output = command()
+        .args([
+            "transcribe",
+            "recording.mp3",
+            "--transcriber",
+            "wit",
+            "-w",
+            "test",
+            "-l",
+            "en",
+            "--wit-audio",
+            "wav",
+            "--wit-concurrency",
+            &usize::MAX.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--wit-concurrency"));
+}
+
+#[cfg(feature = "cohere")]
+#[test]
+fn skipped_audio_never_loads_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("ready.wav");
+    let model = dir.path().join("broken.gguf");
+    std::fs::write(&model, b"broken model").unwrap();
+    std::fs::write(&input, b"audio").unwrap();
+    let run = || {
+        command()
+            .arg(&input)
+            .args(["--transcriber", "cohere", "--device", "cpu", "--model"])
+            .arg(&model)
+            .args([
+                "-f",
+                "txt",
+                "--skip-existing",
+                "--output-mode",
+                "side-by-side",
+            ])
+            .output()
+            .unwrap()
+    };
+    let output = dir.path().join("ready.txt");
+    std::fs::write(&output, "existing").unwrap();
+    let skipped = run();
+    assert!(skipped.status.success(), "{}", stderr(&skipped));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "existing");
+    std::fs::remove_file(&output).unwrap();
+    assert_eq!(run().status.code(), Some(1));
+}
+
+#[cfg(feature = "cohere")]
+#[test]
+fn comparison_batches_require_fixed_windows_and_report_the_actual_digest() {
+    let output = cohere(&["--cohere-fixed-batches", "--vad", "silero"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("--vad none"),
+        "{}",
+        stderr(&output)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("test.wav");
+    let model = dir.path().join("model.gguf");
+    std::fs::write(&input, "dummy").unwrap();
+    std::fs::write(&model, "abc").unwrap();
+    let output = command()
+        .arg(&input)
+        .arg("--model")
+        .arg(&model)
+        .args([
+            "--transcriber",
+            "cohere",
+            "--cohere-fixed-batches",
+            "--cohere-batch-size",
+            "4",
+            "--device",
+            "cpu",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output)
+            .contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        "{}",
+        stderr(&output)
+    );
 }

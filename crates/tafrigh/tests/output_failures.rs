@@ -48,6 +48,49 @@ fn assert_text(path: &Path, text: &str) {
     );
 }
 
+#[test]
+fn duplicate_formats_preserve_the_requested_output_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let writer = OutputWriter::new().formats([BuiltinFormat::Txt, BuiltinFormat::Txt]);
+    let written = writer
+        .write(dir, "talk", &[Segment::new(0.0, 1.0, "text")])
+        .unwrap();
+    assert_eq!(written.files, [dir.join("talk.txt"), dir.join("talk.txt")]);
+    assert_text(&dir.join("talk.txt"), "text");
+    assert!(writer.exists(dir, "talk"));
+}
+
+#[tokio::test]
+async fn duplicate_formats_allow_resume_with_other_formats() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let input = media(root, "talk.mp3", "two words");
+    let transcriber = Arc::new(RecordingTranscriber::default());
+    let writer = OutputWriter::new()
+        .formats([BuiltinFormat::Txt, BuiltinFormat::Txt, BuiltinFormat::Srt])
+        .keep_uncompacted(true);
+    let pipeline = Tafrigh::builder(transcriber.clone())
+        .output(writer.clone())
+        .output_mode(OutputMode::SideBySide)
+        .skip_existing(true)
+        .build();
+    let run = || pipeline.run([Input::Path(input.clone())], &NoProgress);
+    let first = run().await.unwrap();
+    assert!(
+        matches!(first.items[0].status, ItemStatus::Transcribed { .. }),
+        "{first:?}"
+    );
+    assert!(writer.exists(root, "talk"));
+    assert_text(&root.join("talk.txt"), "two words");
+    assert!(root.join("talk.srt").is_file());
+    assert!(matches!(
+        run().await.unwrap().items[0].status,
+        ItemStatus::Skipped
+    ));
+    assert_eq!(transcriber.0.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn long_media_names_are_written_and_skipped_on_retry() {
     for (character, count, bytes) in [
@@ -215,7 +258,7 @@ async fn directories_from_later_inputs_are_reserved_before_any_files() {
 
 #[tokio::test]
 async fn side_by_side_preserves_directories_for_every_output_variant() {
-    for directory in ["a.srt", "a.words.srt", "a.uncompacted.srt", "a.srt.tmp"] {
+    for directory in ["a.srt", "a.words.srt", "a.uncompacted.srt"] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let input = media(root, "a.mp3", "recording");
@@ -384,4 +427,98 @@ async fn existing_outputs_are_skipped_only_when_all_requested_files_exist() {
         .collect();
     files.sort();
     assert_eq!(files, ["talk.srt", "talk.txt"]);
+}
+
+#[tokio::test]
+async fn input_is_never_reserved_as_an_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let input = media(root, "recording.txt", "source");
+    let other = media(root, "recording.wav", "other");
+    let report = Tafrigh::builder(RecordingTranscriber::default())
+        .output(writer())
+        .output_mode(OutputMode::SideBySide)
+        .build()
+        .run(
+            [Input::Path(other), Input::Path(input.clone())],
+            &NoProgress,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.failures(), 0);
+    assert_eq!(std::fs::read_to_string(input).unwrap(), "source");
+    assert_text(&root.join("recording-2.txt"), "other");
+    assert_text(&root.join("recording-3.txt"), "source");
+}
+
+#[tokio::test]
+async fn skipped_run_preserves_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = media(dir.path(), "talk.mp3", "text");
+    let pipe = Tafrigh::builder(RecordingTranscriber::default())
+        .output(writer())
+        .output_mode(OutputMode::Flat(dir.path().to_owned()))
+        .sample(1)
+        .skip_existing(true)
+        .build();
+    let run = || pipe.run([Input::Path(input.clone())], &NoProgress);
+    assert_eq!(run().await.unwrap().failures(), 0);
+    let path = dir.path().join("sample.csv");
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        run().await.unwrap().items[0].status,
+        ItemStatus::Skipped
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn skip_failed_chunk_leaves_incomplete_until_success() {
+    struct Partial;
+    #[async_trait::async_trait]
+    impl Transcriber for Partial {
+        async fn transcribe(
+            &self,
+            _: &Path,
+            p: &dyn Progress<TranscribeEvent>,
+        ) -> Result<Vec<Segment>> {
+            p.report(TranscribeEvent::ChunkSkipped {
+                index: 0,
+                start: 0.,
+                end: 1.,
+                error: Arc::new(std::io::Error::other("failed")),
+            });
+            Ok(vec![])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = media(dir.path(), "clip.wav", "restored");
+    let run = |builder: tafrigh::TafrighBuilder| {
+        builder
+            .output(writer())
+            .skip_existing(true)
+            .output_mode(OutputMode::SideBySide)
+            .build()
+    };
+    let inputs = [Input::Path(path.clone())];
+    let partial = run(Tafrigh::builder(Partial))
+        .run(inputs.clone(), &NoProgress)
+        .await
+        .unwrap();
+    assert_eq!(partial.failures(), 1);
+    assert_text(&path.with_extension("txt"), "");
+    let healthy = run(Tafrigh::builder(RecordingTranscriber::default()));
+    assert_eq!(
+        healthy
+            .run(inputs.clone(), &NoProgress)
+            .await
+            .unwrap()
+            .failures(),
+        0
+    );
+    assert_text(&path.with_extension("txt"), "restored");
+    assert!(matches!(
+        healthy.run(inputs, &NoProgress).await.unwrap().items[0].status,
+        ItemStatus::Skipped
+    ));
 }

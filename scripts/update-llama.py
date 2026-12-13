@@ -9,7 +9,8 @@ import re
 import subprocess
 import tempfile
 
-from fetch import download, verified_crate
+from fetch import download, verified_bindings
+from managed import apply_patch, update_files
 
 REPOSITORY = "https://github.com/utilityai/llama-cpp-rs"
 
@@ -18,27 +19,15 @@ def generate(crate, version, work, previous):
     metadata = dict(previous, version=version, archives=[])
     files = {}
     roots = {}
-    manifests = {}
-    for name in ("llama-cpp-sys-2", "llama-cpp-2"):
-        root, manifest, data, entry = verified_crate(name, version, work, REPOSITORY)
-        roots[name], manifests[name] = root, manifest
+    safe, sys = verified_bindings("llama-cpp-2", "llama-cpp-sys-2", version, work, REPOSITORY)
+    for root, _, data, entry in (sys, safe):
+        roots[entry["name"]] = root
         files["native/" + entry["archive"]] = data
         metadata["archives"].append(entry)
-    if len({entry["commit"] for entry in metadata["archives"]}) != 1:
-        raise ValueError("safe and raw archives came from different commits")
-    requirement = manifests["llama-cpp-2"]["dependencies"]["llama-cpp-sys-2"]["version"]
-    if requirement not in (version, "=" + version, "^" + version):
-        raise ValueError("safe bindings require a different sys version")
     if version == previous["version"] and previous["archives"] and previous["archives"] != metadata["archives"]:
         raise ValueError("the checked-in pin disagrees with crates.io")
     for entry in metadata["patches"]:
-        text = (crate / "native" / entry["patch"]).read_text()
-        headers = [line for line in text.splitlines() if line.startswith(("--- ", "+++ "))]
-        if headers != [f"--- a/{entry['path']}", f"+++ b/{entry['path']}"]:
-            raise ValueError(f"patch target disagrees with upstream.json: {entry['patch']}")
-        for flags in (["--check"], []):
-            subprocess.run(["git", "apply", *flags, "--whitespace=nowarn", "-"], input=text,
-                           encoding="utf-8", cwd=roots[entry["crate"]], check=True)
+        apply_patch(crate, entry, roots[entry["crate"]])
     raw = roots["llama-cpp-sys-2"]
     for name in ("LICENSE-MIT", "LICENSE-APACHE"):
         # The crates.io archives omit the workspace license files.
@@ -65,22 +54,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="tafrigh-llama-update-") as temporary:
         files = generate(crate, args.version, Path(temporary), previous)
     removed = {"native/" + entry["archive"] for entry in previous["archives"]} - files.keys()
-    changed = [name for name, data in files.items() if not (crate / name).exists() or (crate / name).read_bytes() != data]
-    for name in sorted(set(changed) | removed):
-        print(name)
+    update_files(crate, files, removed, args.check)
     if args.check:
-        if changed or removed:
-            raise SystemExit("regeneration differs; no files changed")
         print(f"Verified {len(files)} bundled files byte-for-byte.")
-        return
-    # Validate both downloads and patches before replacing any managed files.
-    for name in removed:
-        (crate / name).unlink()
-    for name in changed:
-        path = crate / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(files[name])
-    print(f"Refreshed {args.version}; review dependencies and ggml compatibility before building.")
+    else:
+        print(f"Refreshed {args.version}; review dependencies and ggml compatibility before building.")
 
 
 if __name__ == "__main__":

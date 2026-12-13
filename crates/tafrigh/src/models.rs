@@ -1,7 +1,7 @@
 //! What the local model backends share, enabled by the `models` feature: where a model runs,
 //! the model cache, and verified downloads.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -11,6 +11,27 @@ use tokio::io::AsyncWriteExt;
 
 /// Native inference threads the ggml runtime of the GGUF backends can use at most.
 pub const MAX_THREADS: usize = 512;
+
+/// Automatic CPU budget for local recognizers, respecting process constraints.
+pub fn available_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_THREADS)
+}
+
+/// Wait for an inference reply, including a reply that raced a worker shutdown.
+/// A queue permit reserved before shutdown can leave a sender alive after the
+/// last worker has gone, so the reply alone cannot guarantee termination.
+pub async fn worker_reply<T>(
+    mut result: tokio::sync::oneshot::Receiver<T>,
+    closed: impl Future<Output = ()>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer=&mut result=>answer.ok(),
+        ()=closed=>result.try_recv().ok(),
+    }
+}
 
 /// Where a local model runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -164,17 +185,120 @@ pub fn hugging_face(repository: &str, revision: &str) -> String {
     format!("https://huggingface.co/{repository}/resolve/{revision}")
 }
 
-async fn cached(path: &Path, size: u64) -> Result<bool, ModelDownloadError> {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => Ok(metadata.is_file() && metadata.len() == size),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+/// SHA-256 for logging or verifying the exact model used. Reads in bounded blocks.
+pub fn file_sha256(path: &Path) -> std::io::Result<String> {
+    crate::files::digest(path).map(|bytes| crate::files::hex(&bytes))
+}
+
+/// Describes a pinned download or conversion. Only public revision identifiers belong in source.
+pub struct CacheEntry {
+    /// Expected output, including the converted digest for a conversion.
+    pub file: ModelMetadata,
+    /// Repository revision or source fingerprint.
+    pub source: String,
+    /// Conversion identity, if the cached bytes differ from the downloaded bytes.
+    pub conversion: Option<&'static str>,
+}
+
+impl CacheEntry {
+    fn receipt(&self) -> String {
+        serde_json::json!({"source":self.source,"sha256":self.file.sha256,"conversion":self.conversion}).to_string()
     }
+
+    fn receipt_path(&self, directory: &Path) -> PathBuf {
+        directory.join(format!("{}.tafrigh.json", self.file.filename))
+    }
+
+    async fn cached(&self, directory: &Path, verify: bool) -> Result<bool, ModelDownloadError> {
+        let path = directory.join(self.file.filename);
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_file() && meta.len() == self.file.size => {}
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        match tokio::fs::read_to_string(self.receipt_path(directory)).await {
+            Ok(value) if value != self.receipt() => return Ok(false),
+            Ok(_) => {}
+            // Legacy caches also work offline.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if !verify {
+            return Ok(true);
+        }
+        let digest = tokio::task::spawn_blocking(move || file_sha256(&path))
+            .await
+            .map_err(std::io::Error::other)??;
+        Ok(digest == self.file.sha256)
+    }
+
+    /// Returns the existing entry or exclusive publication rights on a cache miss.
+    pub async fn acquire(&self, directory: &Path) -> Result<CacheAccess, ModelDownloadError> {
+        self.acquire_with(directory, verify_models()).await
+    }
+
+    async fn acquire_with(
+        &self,
+        directory: &Path,
+        verify: bool,
+    ) -> Result<CacheAccess, ModelDownloadError> {
+        let destination = directory.join(self.file.filename);
+        if self.cached(directory, verify).await? {
+            return Ok(CacheAccess::Hit(destination));
+        }
+        tokio::fs::create_dir_all(directory).await?;
+        let guard = lock(&directory.join(format!("{}.lock", self.file.filename))).await?;
+        if self.cached(directory, verify).await? {
+            return Ok(CacheAccess::Hit(destination));
+        }
+        Ok(CacheAccess::Miss(CacheWriter {
+            destination,
+            receipt_path: self.receipt_path(directory),
+            receipt: self.receipt(),
+            _lock: guard,
+        }))
+    }
+}
+
+/// Outcome of looking up a pinned cache entry.
+#[derive(Debug)]
+pub enum CacheAccess {
+    /// A usable file was found, possibly after another process finished writing it.
+    Hit(PathBuf),
+    /// The caller has exclusive permission to publish this entry.
+    Miss(CacheWriter),
+}
+
+/// Binds the writer lock and receipt to the destination checked during acquisition.
+#[derive(Debug)]
+pub struct CacheWriter {
+    destination: PathBuf,
+    receipt_path: PathBuf,
+    receipt: String,
+    _lock: std::fs::File,
+}
+
+impl CacheWriter {
+    /// Publish verified bytes from a staging file on the same filesystem.
+    pub fn publish(self, part: &Path) -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        let directory = self.destination.parent().expect("cache directory");
+        let mut receipt = tempfile::NamedTempFile::new_in(directory)?;
+        receipt.write_all(self.receipt.as_bytes())?;
+        std::fs::rename(part, &self.destination)?;
+        receipt.persist(self.receipt_path).map_err(|e| e.error)?;
+        Ok(self.destination)
+    }
+}
+
+fn verify_models() -> bool {
+    std::env::var_os("TAFRIGH_VERIFY_MODELS").as_deref() == Some("1".as_ref())
 }
 
 /// Downloads a pinned file, checking its length and SHA-256 before publishing it.
 ///
-/// Existing files with the expected length are reused without hashing. Concurrent callers
+/// Matching cache hits are rehashed when `TAFRIGH_VERIFY_MODELS=1`. Concurrent callers
 /// share a filesystem lock; stale partial downloads are restarted. `base_url` names the
 /// directory containing `metadata.filename`. The callback should return promptly.
 pub async fn download(
@@ -183,30 +307,32 @@ pub async fn download(
     base_url: &str,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
 ) -> Result<PathBuf, ModelDownloadError> {
-    let destination = directory.join(metadata.filename);
-    if cached(&destination, metadata.size).await? {
-        return Ok(destination);
-    }
-    tokio::fs::create_dir_all(directory).await?;
-    let _lock = lock(&directory.join(format!("{}.lock", metadata.filename))).await?;
-    // Another process may have completed the download while this one waited.
-    if cached(&destination, metadata.size).await? {
-        return Ok(destination);
-    }
+    download_with(directory, metadata, base_url, progress, verify_models()).await
+}
+
+async fn download_with(
+    directory: &Path,
+    metadata: ModelMetadata,
+    base_url: &str,
+    progress: &(dyn Fn(DownloadProgress) + Send + Sync),
+    verify: bool,
+) -> Result<PathBuf, ModelDownloadError> {
+    let entry = CacheEntry {
+        file: metadata,
+        source: base_url.to_owned(),
+        conversion: None,
+    };
+    let writer = match entry.acquire_with(directory, verify).await? {
+        CacheAccess::Hit(path) => return Ok(path),
+        CacheAccess::Miss(writer) => writer,
+    };
     let part = directory.join(format!("{}.part", metadata.filename));
     let result = download_part(&part, metadata, base_url, progress).await;
     if let Err(error) = result {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(error);
     }
-    // An old wrong-sized file is not usable. Remove it for Windows rename semantics too.
-    match tokio::fs::remove_file(&destination).await {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    tokio::fs::rename(&part, &destination).await?;
-    Ok(destination)
+    Ok(writer.publish(&part)?)
 }
 
 /// Locks `path` for this process, waiting while another download holds it.
@@ -278,10 +404,7 @@ async fn download_part(
             actual: downloaded,
         });
     }
-    let mut actual = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        write!(actual, "{byte:02x}").expect("writing to a String cannot fail");
-    }
+    let actual = crate::files::hex(&hasher.finalize());
     if actual != metadata.sha256 {
         return Err(ModelDownloadError::DownloadHash {
             filename: metadata.filename.into(),
@@ -408,6 +531,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_cache_repairs_same_size_corruption() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TEST_MODEL.filename), b"abd").unwrap();
+        for _ in 0..2 {
+            let path = download_with(dir.path(), TEST_MODEL, &server.uri(), &|_| {}, true)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"abc");
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_cache_refreshes_changed_converter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut entry = CacheEntry {
+            file: TEST_MODEL,
+            source: "revision".into(),
+            conversion: Some("one"),
+        };
+        let CacheAccess::Miss(writer) = entry.acquire(dir.path()).await.unwrap() else {
+            panic!("unexpected hit")
+        };
+        let part = dir.path().join("part");
+        std::fs::write(&part, b"abc").unwrap();
+        writer.publish(&part).unwrap();
+        assert!(matches!(
+            entry.acquire(dir.path()).await.unwrap(),
+            CacheAccess::Hit(_)
+        ));
+        entry.conversion = Some("two");
+        assert!(matches!(
+            entry.acquire(dir.path()).await.unwrap(),
+            CacheAccess::Miss(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn verify_cache_refreshes_changed_revision() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abc"))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        for rev in ["v1", "v1", "v2"] {
+            download(
+                dir.path(),
+                TEST_MODEL,
+                &format!("{}/{rev}", server.uri()),
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn cached_file_with_expected_size_skips_network_and_hashing() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -419,9 +606,13 @@ mod tests {
         let expected = directory.path().join("tiny.gguf");
         std::fs::write(&expected, b"xyz").unwrap();
         assert_eq!(
-            download(directory.path(), TEST_MODEL, &server.uri(), &|_| panic!(
-                "cached file should not report a download"
-            ))
+            download_with(
+                directory.path(),
+                TEST_MODEL,
+                &server.uri(),
+                &|_| panic!("cached file should not report a download"),
+                false
+            )
             .await
             .unwrap(),
             expected

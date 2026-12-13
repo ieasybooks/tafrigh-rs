@@ -6,7 +6,7 @@ use tafrigh::audio::AudioChunk;
 use tafrigh::{BoxError, ChunkRecognizer, Recognition, Utterance, Word};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::model::{DownloadProgress, fetch};
+use crate::model::{self, DownloadProgress};
 use crate::{MAX_THREADS, TinyAsrError};
 
 /// The model's language, and the only one tafrigh uses it for.
@@ -55,19 +55,9 @@ impl TinyAsrRecognizer {
                 "threads must not exceed {MAX_THREADS}"
             )));
         }
-        let bytes = fetch(config.model_dir.as_deref(), &progress).await?;
-        let models = tokio::task::spawn_blocking(move || {
-            tinyasr::Models::load(tinyasr::Files {
-                asr: &bytes.asr,
-                vad: &bytes.vad,
-            })
-        })
-        .await?
-        .map_err(TinyAsrError::Load)?;
+        let models = model::load(config.model_dir.as_deref(), &progress).await?;
         let threads = match config.threads {
-            0 => std::thread::available_parallelism()
-                .map_or(1, std::num::NonZero::get)
-                .min(MAX_THREADS),
+            0 => tafrigh::models::available_threads(),
             threads => threads,
         };
         Ok(Self {

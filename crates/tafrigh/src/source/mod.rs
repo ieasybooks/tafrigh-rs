@@ -10,7 +10,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 pub(crate) use local::discover_local;
-use local::is_media_path;
 pub use ytdlp::YtDlp;
 
 /// Something to transcribe, as given by the user.
@@ -76,7 +75,7 @@ impl fmt::Display for Input {
 /// A single recording to transcribe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaItem {
-    /// Output file stem; unique per item within a run.
+    /// Suggested output stem. The output layout resolves collisions per directory.
     pub id: Arc<str>,
     /// Human-readable name, e.g. a video title or file name.
     pub title: Option<Arc<str>>,

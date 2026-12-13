@@ -56,6 +56,13 @@ pub enum Error {
     #[error("voice activity detection failed")]
     Vad(#[source] BoxError),
 
+    /// Partial files were saved and will be retried on resume.
+    #[error("saved incomplete transcript after skipping {skipped} failed chunk(s)")]
+    Incomplete {
+        /// Number of failed original chunks.
+        skipped: usize,
+    },
+
     /// A chunk failed after the recognizer's own retries.
     #[error("chunk #{index} ({start:.2}s–{end:.2}s) could not be recognized")]
     Recognition {
@@ -83,6 +90,10 @@ pub enum Error {
         #[source]
         source: BoxError,
     },
+
+    /// The shared transcriber could not be initialized. This stops the entire run.
+    #[error("transcriber setup failed")]
+    Setup(#[source] std::sync::Arc<dyn std::error::Error + Send + Sync>),
 
     /// Options are inconsistent or out of range.
     #[error("invalid configuration: {0}")]

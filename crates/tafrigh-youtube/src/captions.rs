@@ -36,34 +36,31 @@ pub(super) fn select_track(info: &mut Value, language: &str) -> Result<()> {
             "the youtube transcriber requires a YouTube video".into(),
         ));
     }
-    let manual = info["subtitles"][language]
-        .as_array()
-        .filter(|tracks| !tracks.is_empty());
     let automatic = &info["automatic_captions"];
-    let tracks = manual.or_else(|| {
-        automatic[format!("{language}-orig")]
-            .as_array()
-            .or_else(|| automatic[language].as_array())
-    });
-    let track = tracks
-        .and_then(|tracks| {
-            tracks.iter().find(|track| {
-                track["ext"] == "json3"
-                    && track["url"].as_str().is_some_and(|url| {
-                        // Translated captions carry a tlang query parameter. Do not mistake them
-                        // for speech in the requested language, even under an unsuffixed key.
-                        !url.split_once('?').is_some_and(|(_, query)| {
-                            query.split('&').any(|part| part.starts_with("tlang="))
-                        })
-                    })
+    let track = [
+        &info["subtitles"][language],
+        &automatic[format!("{language}-orig")],
+        &automatic[language],
+    ]
+    .into_iter()
+    .filter_map(Value::as_array)
+    .flatten()
+    .find(|track| {
+        track["ext"] == "json3"
+            && track["url"].as_str().is_some_and(|url| {
+                // Translated captions carry a tlang query parameter. Do not mistake them
+                // for speech in the requested language, even under an unsuffixed key.
+                !url.split_once('?').is_some_and(|(_, query)| {
+                    query.split('&').any(|part| part.starts_with("tlang="))
+                })
             })
-        })
-        .cloned()
-        .ok_or_else(|| {
-            Error::Source(format!(
-                "no original captions available for language {language}"
-            ))
-        })?;
+    })
+    .cloned()
+    .ok_or_else(|| {
+        Error::Source(format!(
+            "no original captions available for language {language}"
+        ))
+    })?;
     info["subtitles"] = serde_json::json!({language: [track]});
     info["automatic_captions"] = serde_json::json!({});
     if let Some(info) = info.as_object_mut() {
@@ -206,6 +203,14 @@ pub(super) fn parse_json3(bytes: &[u8]) -> Result<Vec<Segment>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unusable_manual_and_original_tracks_fall_back_to_valid_json3() {
+        let track = json!([{"ext":"json3","url":"https://www.youtube.com/api/timedtext?lang=ar"}]);
+        let mut info = json!({"extractor_key":"Youtube","subtitles":{"ar":[{"ext":"vtt"}]},"automatic_captions":{"ar-orig":[],"ar":track}});
+        select_track(&mut info, "ar").unwrap();
+        assert_eq!(info["subtitles"]["ar"], track);
+    }
 
     #[test]
     fn selects_manual_then_original_automatic_captions() {

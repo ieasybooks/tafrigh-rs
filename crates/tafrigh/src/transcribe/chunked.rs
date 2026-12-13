@@ -14,7 +14,8 @@ use crate::audio::{
 };
 use crate::error::task_result;
 use crate::event::{Progress, TranscribeEvent};
-use crate::segment::{Merger, Segmenter, SpeechSpan};
+use crate::segment::{Merger, Segmenter, SpeechGroup, SpeechSpan};
+use crate::types::timestamp_millis;
 use crate::{Error, ErrorChain, Result, Segment, Word};
 
 /// What to do when a chunk still fails after the recognizer's own retries.
@@ -70,9 +71,7 @@ impl ChunkOptions {
     /// whole samples that chunking and padding round them to.
     #[must_use]
     pub fn longest_request(&self) -> Duration {
-        let pad = self
-            .padding
-            .map_or(0, |padding| duration_to_samples(padding.length));
+        let pad = self.padding.map_or(0, Padding::samples_per_side);
         samples_to_duration(
             duration_to_samples(self.max_chunk).saturating_add(pad.saturating_mul(2)),
         )
@@ -212,6 +211,145 @@ impl ChunkedTranscriber {
     }
 }
 
+struct FileResults<'a> {
+    engine: &'a ChunkedTranscriber,
+    media: &'a Path,
+    progress: &'a dyn Progress<TranscribeEvent>,
+    tally: Tally,
+    retries: std::collections::VecDeque<Request>,
+    segments: Vec<(usize, Segment)>,
+}
+impl FileResults<'_> {
+    async fn process(&mut self, mut rx: mpsc::Receiver<Produced>, limit: usize) -> Result<()> {
+        let recognizer = self.engine.recognizer.as_ref();
+        let fixed = recognizer.fixed_batch_size().unwrap_or(1).clamp(1, limit);
+        let mut group = Vec::new();
+        let mut inflight = FuturesUnordered::new();
+        let mut receiving = true;
+        loop {
+            while inflight.len() < limit {
+                let Some(again) = self.retries.pop_front() else {
+                    break;
+                };
+                inflight.push(recognize(recognizer, again));
+            }
+            // Keep comparison groups file-local and separate from individual retries.
+            let ready = inflight.len() < limit && (fixed == 1 || inflight.is_empty());
+            tokio::select! {
+                biased;
+                Some((request, result)) = inflight.next(), if !inflight.is_empty() => {
+                    self.record(&request, result)?;
+                }
+                message = rx.recv(), if receiving && ready => match message {
+                    Some(Produced::Chunk(request)) => {
+                        let meta = ChunkMeta::of(&request.chunk);
+                        self.progress.report(TranscribeEvent::ChunkQueued {
+                            index: meta.index,
+                            start: meta.start,
+                            end: meta.end,
+                        });
+                        self.tally.queued(&request);
+                        if fixed == 1 {
+                            inflight.push(recognize(recognizer, *request));
+                        } else {
+                            group.push(*request);
+                            if group.len() == fixed {
+                                self.process_group(&mut group).await?;
+                            }
+                        }
+                    }
+                    Some(Produced::Decoded(seconds)) => {
+                        self.progress.report(TranscribeEvent::Decoded { seconds });
+                    }
+                    Some(Produced::Segmented(chunks)) => {
+                        self.progress.report(TranscribeEvent::Segmented { chunks });
+                    }
+                    None => {
+                        receiving = false;
+                        if !group.is_empty() {
+                            self.process_group(&mut group).await?;
+                        }
+                    }
+                },
+                else => return Ok(()),
+            }
+        }
+    }
+
+    async fn process_group(&mut self, group: &mut Vec<Request>) -> Result<()> {
+        let chunks: Vec<_> = group.iter().map(|r| &r.chunk).collect();
+        let results = self.engine.recognizer.recognize_batch(&chunks).await;
+        if results.len() == group.len() {
+            for (request, result) in group.drain(..).zip(results) {
+                self.record(&request, result)?;
+            }
+        } else {
+            for request in group.drain(..) {
+                self.record(
+                    &request,
+                    Err("batch response count did not match requests".into()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        request: &Request,
+        result: Result<Recognition, crate::BoxError>,
+    ) -> Result<()> {
+        let Self {
+            engine,
+            media,
+            progress,
+            tally,
+            retries,
+            segments,
+        } = self;
+        let meta = ChunkMeta::of(&request.chunk);
+        let resent = matches!(request.kind, RequestKind::Resend);
+        match result {
+            Ok(recognition) => {
+                let recognized = meta.recognized(recognition);
+                tally.recognized(resent, recognized.segments.is_empty());
+                if resent {
+                    tracing::debug!(
+                        "chunk #{} resend {:.2}s–{:.2}s: {} segment(s)",
+                        meta.index,
+                        meta.start,
+                        meta.end,
+                        recognized.segments.len()
+                    );
+                } else {
+                    progress.report(TranscribeEvent::ChunkRecognized {
+                        index: meta.index,
+                        start: meta.start,
+                        end: meta.end,
+                        empty: recognized.segments.is_empty(),
+                    });
+                    if let Some(min_gap) = engine.options.resend_gaps.map(duration_to_samples)
+                        && recognized.timed
+                    {
+                        for again in engine.resends(request, &recognized.segments, min_gap) {
+                            tally.queued(&again);
+                            retries.push_back(again);
+                        }
+                    }
+                }
+                if resent && !recognized.segments.is_empty() {
+                    split_at_gap(segments, &meta);
+                }
+                segments.extend(recognized.segments.into_iter().map(|s| (meta.index, s)));
+            }
+            Err(source) => {
+                engine.failed(meta, resent, source, media, *progress)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Transcriber for ChunkedTranscriber {
     async fn transcribe(
@@ -228,7 +366,7 @@ impl Transcriber for ChunkedTranscriber {
             .unwrap_or_else(|| self.recognizer.max_in_flight())
             .max(1);
         // Queued chunks hold audio; a short queue is enough to keep requests flowing.
-        let (tx, mut rx) = mpsc::channel(max_in_flight.min(64) + 8);
+        let (tx, rx) = mpsc::channel(max_in_flight.min(64) + 8);
         let producer = Producer {
             decoder: self.decoder.clone(),
             path: media.to_owned(),
@@ -241,81 +379,22 @@ impl Transcriber for ChunkedTranscriber {
             tx,
         };
         let producer_task = tokio::task::spawn_blocking(move || producer.run());
-        let resend_gap = self.options.resend_gaps.map(duration_to_samples);
 
-        let mut inflight = FuturesUnordered::new();
-        let mut segments: Vec<(usize, Segment)> = Vec::new();
-        let mut receiving = true;
-        let mut tally = Tally::default();
-        let outcome: Result<()> = loop {
-            tokio::select! {
-                biased;
-                Some((request, result)) = inflight.next(), if !inflight.is_empty() => {
-                    let request: Request = request;
-                    let meta = ChunkMeta::of(&request.chunk);
-                    let resent = matches!(request.kind, RequestKind::Resend);
-                    match result {
-                        Ok(recognition) => {
-                            let recognized = meta.recognized(recognition);
-                            tally.recognized(resent, recognized.segments.is_empty());
-                            if resent {
-                                tracing::debug!(
-                                    "chunk #{} resend {:.2}s–{:.2}s: {} segment(s)",
-                                    meta.index, meta.start, meta.end, recognized.segments.len()
-                                );
-                            } else {
-                                progress.report(TranscribeEvent::ChunkRecognized {
-                                    index: meta.index,
-                                    start: meta.start,
-                                    end: meta.end,
-                                    empty: recognized.segments.is_empty(),
-                                });
-                                if let Some(min_gap) = resend_gap
-                                    && recognized.timed
-                                {
-                                    for again in
-                                        self.resends(&request, &recognized.segments, min_gap)
-                                    {
-                                        tally.queued(&again);
-                                        inflight.push(recognize(self.recognizer.clone(), again));
-                                    }
-                                }
-                            }
-                            segments.extend(
-                                recognized.segments.into_iter().map(|s| (meta.index, s)),
-                            );
-                        }
-                        Err(source) => {
-                            if let Err(err) = self.failed(meta, resent, source, media, progress) {
-                                break Err(err);
-                            }
-                        }
-                    }
-                }
-                message = rx.recv(), if receiving && inflight.len() < max_in_flight => match message {
-                    Some(Produced::Chunk(request)) => {
-                        let meta = ChunkMeta::of(&request.chunk);
-                        progress.report(TranscribeEvent::ChunkQueued {
-                            index: meta.index,
-                            start: meta.start,
-                            end: meta.end,
-                        });
-                        tally.queued(&request);
-                        inflight.push(recognize(self.recognizer.clone(), *request));
-                    }
-                    Some(Produced::Decoded(seconds)) => {
-                        progress.report(TranscribeEvent::Decoded { seconds });
-                    }
-                    Some(Produced::Segmented(chunks)) => {
-                        progress.report(TranscribeEvent::Segmented { chunks });
-                    }
-                    None => receiving = false,
-                },
-                else => break Ok(()),
-            }
+        let mut results = FileResults {
+            engine: self,
+            progress,
+            media,
+            tally: Tally::default(),
+            retries: std::collections::VecDeque::new(),
+            segments: Vec::new(),
         };
-        drop(rx);
-        drop(inflight);
+        // Drop the receiver and outstanding requests before joining a blocked producer.
+        let outcome = results.process(rx, max_in_flight).await;
+        let FileResults {
+            tally,
+            mut segments,
+            ..
+        } = results;
         tracing::debug!("{}: {tally}", media.display());
 
         let decoding = task_result(producer_task.await);
@@ -327,6 +406,59 @@ impl Transcriber for ChunkedTranscriber {
         segments.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.start.total_cmp(&y.start)));
         Ok(segments.into_iter().map(|(_, segment)| segment).collect())
     }
+}
+
+// A successful retry may belong between words of a single original utterance.
+// Its parent has already completed, and the final sort orders the three pieces.
+fn split_at_gap(segments: &mut Vec<(usize, Segment)>, gap: &ChunkMeta) {
+    let Some((_, host)) = segments
+        .iter_mut()
+        .rev()
+        .find(|(index, s)| *index == gap.index && s.start < gap.start && gap.end < s.end)
+    else {
+        return;
+    };
+    let cut = host.words.partition_point(|w| w.start < gap.start);
+    if cut == 0 || cut >= host.words.len() {
+        return;
+    }
+    let words = host.words.split_off(cut);
+    // A timed word may also carry standalone marks with no timestamp of their own.
+    let left_tokens = host
+        .words
+        .iter()
+        .map(|w| w.text.split_whitespace().count().max(1))
+        .sum();
+    let split = host
+        .text
+        .match_indices(|ch: char| !ch.is_whitespace())
+        .filter(|(i, _)| *i == 0 || host.text[..*i].ends_with(char::is_whitespace))
+        .nth(left_tokens)
+        .map(|(i, _)| i)
+        .or_else(|| host.text.rfind(&words[0].text));
+    let text = if let Some(i) = split {
+        let right = host.text.split_off(i);
+        host.text.truncate(host.text.trim_end().len());
+        right
+    } else {
+        let join = |words: &[Word]| {
+            words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        host.text = join(&host.words);
+        join(&words)
+    };
+    let right = Segment {
+        start: words[0].start,
+        end: host.end,
+        text,
+        words,
+    };
+    host.end = host.words[cut - 1].end;
+    segments.push((gap.index, right));
 }
 
 /// Recognition requests queued for one file, for logs. Retries inside the recognizer are not
@@ -380,8 +512,8 @@ impl std::fmt::Display for Tally {
 /// Audio on its way to the recognizer.
 struct Request {
     chunk: AudioChunk,
-    /// Where the chunk's audio starts in the source, in samples.
-    first_sample: usize,
+    /// The unpadded audio in source sample coordinates.
+    source: SpeechSpan,
     /// Padding samples before the audio in `chunk.samples`.
     lead: usize,
     kind: RequestKind,
@@ -397,14 +529,44 @@ enum RequestKind {
 }
 
 async fn recognize(
-    recognizer: Arc<dyn ChunkRecognizer>,
+    recognizer: &dyn ChunkRecognizer,
     request: Request,
-) -> (Request, std::result::Result<Recognition, crate::BoxError>) {
+) -> (Request, Result<Recognition, crate::BoxError>) {
     let result = recognizer.recognize(&request.chunk).await;
     (request, result)
 }
 
 impl Request {
+    fn new(
+        index: usize,
+        source: SpeechSpan,
+        audio: &[i16],
+        padding: Option<Padding>,
+        kind: RequestKind,
+    ) -> Self {
+        let (samples, lead) = match padding {
+            Some(padding) => padding.apply_samples(audio, index as u64),
+            None => (audio.to_vec(), 0),
+        };
+        Self {
+            chunk: AudioChunk {
+                index,
+                start: samples_to_seconds(source.start),
+                end: samples_to_seconds(source.end),
+                lead_in: samples_to_seconds(lead),
+                samples,
+            },
+            // A custom segmenter can report a span past EOF. Resends may only
+            // slice the PCM that was actually present, excluding either pad.
+            source: SpeechSpan {
+                start: source.start,
+                end: source.start + audio.len(),
+            },
+            lead,
+            kind,
+        }
+    }
+
     /// Stretches of this chunk's speech that `segments` (its recognized words) leave
     /// uncovered, where at least `min_gap` samples of speech went unrecognized.
     ///
@@ -421,8 +583,8 @@ impl Request {
             .map(|word| (seconds_to_samples(word.start), seconds_to_samples(word.end)))
             .collect();
         words.sort_unstable();
-        let first = self.first_sample;
-        let last = first + self.chunk.samples.len() - 2 * self.lead;
+        let first = self.source.start;
+        let last = self.source.end;
 
         // Gaps between recognized words, chunk edges included.
         let mut gaps = Vec::new();
@@ -476,41 +638,17 @@ impl Request {
 
     /// A request for `region` (source samples within this chunk), padded like the chunk.
     fn resend(&self, region: SpeechSpan, padding: Option<Padding>) -> Request {
-        let audio_len = self.chunk.samples.len() - 2 * self.lead;
-        let from = region
-            .start
-            .saturating_sub(self.first_sample)
-            .min(audio_len);
-        let to = region
-            .end
-            .saturating_sub(self.first_sample)
-            .clamp(from, audio_len);
-        let audio = &self.chunk.samples[self.lead + from..self.lead + to];
-        let (samples, lead) = pad(audio, padding, self.chunk.index);
-        Request {
-            chunk: AudioChunk {
-                index: self.chunk.index,
-                start: samples_to_seconds(self.first_sample + from),
-                end: samples_to_seconds(self.first_sample + to),
-                lead_in: samples_to_seconds(lead),
-                samples,
-            },
-            first_sample: self.first_sample + from,
-            lead,
-            kind: RequestKind::Resend,
-        }
-    }
-}
-
-/// Pads `audio`; returns the samples and the padding samples on each side.
-fn pad(audio: &[i16], padding: Option<Padding>, index: usize) -> (Vec<i16>, usize) {
-    match padding {
-        Some(padding) => {
-            let (samples, _) = padding.apply(audio, index as u64);
-            let lead = (samples.len() - audio.len()) / 2;
-            (samples, lead)
-        }
-        None => (audio.to_vec(), 0),
+        let start = region.start.clamp(self.source.start, self.source.end);
+        let end = region.end.clamp(start, self.source.end);
+        let offset = self.lead + (start - self.source.start);
+        let audio = &self.chunk.samples[offset..offset + (end - start)];
+        Self::new(
+            self.chunk.index,
+            SpeechSpan { start, end },
+            audio,
+            padding,
+            RequestKind::Resend,
+        )
     }
 }
 
@@ -564,7 +702,7 @@ impl ChunkMeta {
     /// One segment per utterance, bounded by its words, when every utterance has word
     /// timings; otherwise a single segment spanning the chunk.
     fn recognized(self, recognition: Recognition) -> Recognized {
-        let utterances: Vec<(String, Vec<Word>)> = recognition
+        let mut utterances: Vec<(String, Vec<Word>)> = recognition
             .utterances
             .into_iter()
             .filter_map(|utterance| {
@@ -572,6 +710,19 @@ impl ChunkMeta {
                 (!text.is_empty()).then(|| (text.to_owned(), self.map_words(utterance.words)))
             })
             .collect();
+        if utterances
+            .iter()
+            .flat_map(|(_, w)| w)
+            .any(|w| timestamp_millis(w.start) >= timestamp_millis(w.end))
+        {
+            // Reserve space for words clipped to the same edge, including those in
+            // different utterances. Never extend the recording to fit a subtitle.
+            Word::fit(
+                utterances.iter_mut().flat_map(|(_, words)| words),
+                self.start,
+                self.end,
+            );
+        }
         if utterances.is_empty() {
             return Recognized {
                 segments: Vec::new(),
@@ -653,40 +804,29 @@ impl Producer {
         let mut floats = Vec::with_capacity(BLOCK_SAMPLES);
         let mut spans = Vec::new();
         let mut decoded = 0;
+        // Wait for room in the channel, so only a few chunks' audio is ever waiting.
+        let send = |message| self.tx.blocking_send(message).map_err(|_| Error::Cancelled);
+        let send_chunk = |request| send(Produced::Chunk(Box::new(request)));
         while reader.read(&mut block, BLOCK_SAMPLES)? > 0 {
             decoded += block.len();
             self.chunker.add_audio(&block);
             floats.clear();
             floats.extend(block.iter().copied().map(sample_to_f32));
             session.push(&floats, &mut spans)?;
-            self.send_chunks(&mut spans)?;
-            self.send(Produced::Decoded(samples_to_seconds(decoded)))?;
-            self.chunker.discard_before(session.retain_from());
+            self.chunker.cut(spans.drain(..), send_chunk)?;
+            send(Produced::Decoded(samples_to_seconds(decoded)))?;
+            if let Some(request) = self.chunker.advance(session.retain_from()) {
+                send_chunk(request)?;
+            }
         }
 
         session.finish(&mut spans)?;
-        self.send_chunks(&mut spans)?;
+        self.chunker.cut(spans.drain(..), send_chunk)?;
         if let Some(request) = self.chunker.finish() {
-            self.send(Produced::Chunk(Box::new(request)))?;
+            send_chunk(request)?;
         }
-        self.send(Produced::Segmented(self.chunker.chunks))
+        send(Produced::Segmented(self.chunker.chunks))
     }
-
-    fn send_chunks(&mut self, spans: &mut Vec<SpeechSpan>) -> Result<()> {
-        let tx = &self.tx;
-        self.chunker.cut(spans.drain(..), |request| {
-            send(tx, Produced::Chunk(Box::new(request)))
-        })
-    }
-
-    fn send(&self, message: Produced) -> Result<()> {
-        send(&self.tx, message)
-    }
-}
-
-/// Waits for room in the channel, so only a few chunks' audio is ever waiting.
-fn send(tx: &mpsc::Sender<Produced>, message: Produced) -> Result<()> {
-    tx.blocking_send(message).map_err(|_| Error::Cancelled)
 }
 
 /// Cuts speech spans into padded requests, merging consecutive spans when configured, and
@@ -695,8 +835,6 @@ struct Chunker {
     max_len: usize,
     padding: Option<Padding>,
     merger: Option<Merger>,
-    /// Speech spans inside the chunk the merger is still growing.
-    parts: Vec<SpeechSpan>,
     pcm: PcmWindow,
     /// Chunks cut so far.
     chunks: usize,
@@ -708,7 +846,6 @@ impl Chunker {
             max_len,
             padding,
             merger: merge.then(|| Merger::new(max_len)),
-            parts: Vec::new(),
             pcm: PcmWindow::default(),
             chunks: 0,
         }
@@ -735,17 +872,12 @@ impl Chunker {
                     end: (start + self.max_len).min(span.end),
                 };
                 start = piece.end;
-                let Some(merger) = &mut self.merger else {
-                    send(self.request(piece, vec![piece]))?;
-                    continue;
+                let group = match &mut self.merger {
+                    Some(merger) => merger.push(piece),
+                    None => Some(SpeechGroup::single(piece)),
                 };
-                match merger.push(piece) {
-                    // `piece` starts a new chunk; the finished one holds the parts so far.
-                    Some(finished) => {
-                        let parts = std::mem::replace(&mut self.parts, vec![piece]);
-                        send(self.request(finished, parts))?;
-                    }
-                    None => self.parts.push(piece),
+                if let Some(group) = group {
+                    send(self.request(group))?;
                 }
             }
         }
@@ -754,38 +886,39 @@ impl Chunker {
 
     /// The request for the chunk the merger was still growing when the recording ended.
     fn finish(&mut self) -> Option<Request> {
-        let span = self.merger.as_mut()?.finish()?;
-        let parts = std::mem::take(&mut self.parts);
-        Some(self.request(span, parts))
+        let group = self.merger.as_mut()?.finish()?;
+        Some(self.request(group))
     }
 
-    /// Drops audio before `sample`, except what the chunk being merged still needs.
-    fn discard_before(&mut self, sample: usize) {
+    /// Flush a group that cannot grow before discarding the audio it needs.
+    fn advance(&mut self, sample: usize) -> Option<Request> {
+        let finished = self
+            .merger
+            .as_mut()
+            .and_then(|merger| merger.advance(sample));
+        let request = finished.map(|group| self.request(group));
         let keep = self
             .merger
             .as_ref()
             .and_then(Merger::retain_from)
             .map_or(sample, |start| start.min(sample));
         self.pcm.discard_before(keep);
+        request
     }
 
-    /// The request for the chunk covering `span`, which holds the speech spans `speech`.
-    fn request(&mut self, span: SpeechSpan, speech: Vec<SpeechSpan>) -> Request {
+    /// The request for the merged interval and its individual speech spans.
+    fn request(&mut self, group: SpeechGroup) -> Request {
         let index = self.chunks;
         self.chunks += 1;
-        let (samples, lead) = pad(self.pcm.slice(span), self.padding, index);
-        Request {
-            chunk: AudioChunk {
-                index,
-                start: samples_to_seconds(span.start),
-                end: samples_to_seconds(span.end),
-                lead_in: samples_to_seconds(lead),
-                samples,
+        Request::new(
+            index,
+            group.span,
+            self.pcm.slice(group.span),
+            self.padding,
+            RequestKind::Chunk {
+                speech: group.parts,
             },
-            first_sample: span.start,
-            lead,
-            kind: RequestKind::Chunk { speech },
-        }
+        )
     }
 }
 
@@ -897,6 +1030,158 @@ mod tests {
         }
     }
 
+    async fn transcribe_gaps(recognizer: impl ChunkRecognizer + 'static) -> Vec<Segment> {
+        let duration = Duration::from_secs(3);
+        let opts = ChunkOptions {
+            padding: None,
+            max_chunk: duration,
+            max_in_flight: Some(1),
+            resend_gaps: Some(Duration::from_millis(500)),
+            ..Default::default()
+        };
+        let pipe = ChunkedTranscriber::new(
+            crate::segment::FixedWindows::new(duration).unwrap(),
+            recognizer,
+            opts,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("speech.wav");
+        std::fs::write(&path, request(0, 3 * S, 0, &[]).chunk.wav_bytes()).unwrap();
+        pipe.transcribe(&path, &crate::NoProgress).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn recovered_words_go_inside_their_utterance() {
+        struct Gap(bool);
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for Gap {
+            async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
+                let u = if chunk.start == 0.0 {
+                    Utterance {
+                        text: "A, B!".into(),
+                        words: vec![word(0., 0.4, "A"), word(2.5, 2.8, "B")],
+                    }
+                } else {
+                    Utterance {
+                        text: "middle".into(),
+                        words: if self.0 {
+                            vec![word(0., 2., "middle")]
+                        } else {
+                            vec![]
+                        },
+                    }
+                };
+                Ok(Recognition {
+                    utterances: vec![u],
+                })
+            }
+        }
+        for timed in [true, false] {
+            let s = transcribe_gaps(Gap(timed)).await;
+            assert_eq!(
+                s.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+                ["A,", "middle", "B!"]
+            );
+            assert!(s.windows(2).all(|x| x[0].end <= x[1].start));
+            if timed {
+                assert_eq!(
+                    s.iter()
+                        .flat_map(|s| &s.words)
+                        .map(|w| w.text.as_str())
+                        .collect::<Vec<_>>(),
+                    ["A", "middle", "B"]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovered_words_keep_standalone_marks_with_their_timed_word() {
+        struct Gap;
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for Gap {
+            async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
+                if chunk.start > 0.0 {
+                    return Ok(Recognition::text("وسط"));
+                }
+                Ok(Recognition {
+                    utterances: vec![Utterance {
+                        text: "أ َ ب".into(),
+                        words: vec![word(0., 0.4, "أ َ"), word(2.5, 2.8, "ب")],
+                    }],
+                })
+            }
+        }
+        let segments = transcribe_gaps(Gap).await;
+        assert_eq!(
+            segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["أ َ", "وسط", "ب"]
+        );
+        assert_eq!(segments[0].text, segments[0].words[0].text);
+        assert_eq!(segments[2].text, segments[2].words[0].text);
+    }
+
+    #[test]
+    fn padded_words_keep_visible_times_across_utterances() {
+        let output = META.recognized(Recognition {
+            utterances: (0..10)
+                .map(|i| {
+                    let t = if i < 5 { 0.1 } else { 11.2 };
+                    Utterance {
+                        text: "a".into(),
+                        words: vec![word(t, t + 0.01, "a")],
+                    }
+                })
+                .collect(),
+        });
+        assert_eq!(output.segments.len(), 10);
+        assert!(output.segments.iter().all(|s| s.start >= META.start
+            && s.end <= META.end
+            && (s.end * 1000.).round() > (s.start * 1000.).round()));
+        assert!(output.segments.windows(2).all(|w| w[0].end <= w[1].start));
+    }
+
+    #[tokio::test]
+    async fn retry_concurrency_respects_chunk_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Gaps {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for Gaps {
+            async fn recognize(&self, c: &AudioChunk) -> Result<Recognition, BoxError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if c.end - c.start < 2.9 {
+                    let n = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak.fetch_max(n, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    self.active.fetch_sub(1, Ordering::SeqCst);
+                    return Ok(Recognition::text("middle"));
+                }
+                Ok(Recognition {
+                    utterances: vec![Utterance {
+                        text: "A B C D".into(),
+                        words: vec![
+                            word(0., 0.1, "A"),
+                            word(1., 1.1, "B"),
+                            word(2., 2.1, "C"),
+                            word(2.9, 3., "D"),
+                        ],
+                    }],
+                })
+            }
+        }
+        let rec = Arc::new(Gaps::default());
+        let s = transcribe_gaps(rec.clone()).await;
+        assert_eq!(rec.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(rec.peak.load(Ordering::SeqCst), 1);
+        assert_eq!(s.len(), 7);
+    }
+
     const META: ChunkMeta = ChunkMeta {
         index: 0,
         start: 10.0,
@@ -1002,26 +1287,19 @@ mod tests {
     /// A chunk of `len` samples starting at source sample `first`, padded with `lead` zeros on
     /// each side; sample values count up from 1 so slices are recognizable.
     fn request(first: usize, len: usize, lead: usize, speech: &[(usize, usize)]) -> Request {
-        let mut samples = vec![0; lead];
-        samples.extend((1..=len).map(|i| i as i16));
-        samples.extend(std::iter::repeat_n(0, lead));
-        Request {
-            chunk: AudioChunk {
-                index: 3,
-                start: samples_to_seconds(first),
-                end: samples_to_seconds(first + len),
-                lead_in: samples_to_seconds(lead),
-                samples,
-            },
-            first_sample: first,
-            lead,
-            kind: RequestKind::Chunk {
+        let audio: Vec<_> = (1..=len).map(|i| i as i16).collect();
+        Request::new(
+            3,
+            span(first, first + len),
+            &audio,
+            Some(Padding::silence(samples_to_duration(lead))),
+            RequestKind::Chunk {
                 speech: speech
                     .iter()
                     .map(|&(start, end)| SpeechSpan { start, end })
                     .collect(),
             },
-        }
+        )
     }
 
     /// A segment holding one word per `(start, end)`, in seconds.
@@ -1114,6 +1392,21 @@ mod tests {
         // Regions reaching past the chunk are clamped to it.
         let clamped = chunk.resend(span(53 * S, 60 * S), None);
         assert_eq!(clamped.chunk.samples.len(), S);
+    }
+
+    #[test]
+    fn silence_flushes_a_merged_request_with_the_original_speech_spans() {
+        let mut chunker = Chunker::new(10, true, None);
+        chunker.add_audio(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let speech = [span(1, 3), span(5, 7)];
+        chunker
+            .cut(speech.into_iter(), |_| panic!("group still has room"))
+            .unwrap();
+        assert!(chunker.advance(10).is_none());
+        let request = chunker.advance(11).unwrap();
+        assert_eq!(request.chunk.samples, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(request.missed_speech(&[], 1), speech);
+        assert!(chunker.finish().is_none());
     }
 
     #[test]

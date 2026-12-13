@@ -1,3 +1,4 @@
+use crate::files;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -7,8 +8,101 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::{Media, MediaItem, is_media_path};
+use super::{Media, MediaItem};
 use crate::{Error, Result};
+use sha2::{Digest, Sha256};
+
+struct DownloadCache(PathBuf);
+
+impl DownloadCache {
+    fn new(dir: &Path, url: &str, args: &[String]) -> Self {
+        let key = Sha256::digest(serde_json::to_vec(&(url, args)).expect("string array"));
+        Self(dir.join(format!(".tafrigh-{}.download", files::hex(&key))))
+    }
+
+    async fn lookup(&self) -> Option<PathBuf> {
+        let bytes = tokio::fs::read(&self.0).await.ok()?;
+        let (path, expected): (PathBuf, [u8; 32]) = serde_json::from_slice(&bytes).ok()?;
+        let path = path.canonicalize().ok()?;
+        let root = self.0.parent()?.canonicalize().ok()?;
+        if !path.starts_with(root) || !path.is_file() {
+            return None;
+        }
+        (audio_hash(&path).await.ok()? == expected).then_some(path)
+    }
+
+    async fn record(&self, path: &Path) {
+        let store = async {
+            let digest = audio_hash(path).await?;
+            let path = path.canonicalize()?;
+            files::write_atomic(&self.0, |out| {
+                Ok(serde_json::to_writer(out, &(path, digest))?)
+            })
+            .map_err(std::io::Error::other)
+        };
+        if let Err(error) = store.await {
+            tracing::warn!(%error, "could not cache downloaded audio");
+        }
+    }
+}
+
+async fn audio_hash(path: &Path) -> std::io::Result<[u8; 32]> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || files::digest(&path)).await?
+}
+
+fn publish_download(source: &Path, target: &Path) -> Result<PathBuf> {
+    publish_with(source, target, |from, to| {
+        // Prefer a no-replace move. The staging directory owns cleanup on failure.
+        let mut file = tempfile::TempPath::try_from_path(from)?;
+        file.disable_cleanup(true);
+        file.persist_noclobber(to).map_err(|e| e.error)
+    })
+}
+
+fn publish_with(
+    source: &Path,
+    target: &Path,
+    publish: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let error = |e| Error::io(format!("saving {}", target.display()), e);
+    std::fs::create_dir_all(target.parent().expect("download directory")).map_err(error)?;
+    let mut path = target.to_owned();
+    for suffix in 2.. {
+        let result = publish(source, &path).or_else(|e| match e.kind() {
+            // Some filesystems reject both no-replace moves and hard links.
+            // Linux can report EPERM for a filesystem without link support.
+            std::io::ErrorKind::Unsupported
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::CrossesDevices => copy_new(std::fs::File::open(source)?, &path),
+            _ => Err(e),
+        });
+        match result {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let mut stem = target.file_stem().unwrap_or_default().to_owned();
+                stem.push(format!("-{suffix}"));
+                if let Some(ext) = target.extension() {
+                    stem.push(".");
+                    stem.push(ext);
+                }
+                path = target.with_file_name(stem);
+            }
+            Err(e) => return Err(error(e)),
+        }
+    }
+    unreachable!()
+}
+
+fn copy_new(mut source: impl std::io::Read, path: &Path) -> std::io::Result<()> {
+    let mut output = std::fs::File::create_new(path)?;
+    let result = std::io::copy(&mut source, &mut output).and_then(|_| output.sync_all());
+    if result.is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
 
 /// Resolves and downloads URLs with the `yt-dlp` executable.
 ///
@@ -58,7 +152,7 @@ impl YtDlp {
         self
     }
 
-    /// Writes yt-dlp's JSON for each resolved URL to `<download dir>/<id>.info.json`.
+    /// Writes yt-dlp's JSON for each resolved URL to `<download dir>/.tafrigh-metadata/<id>.info.json`.
     #[must_use]
     pub fn save_metadata(mut self, save: bool) -> Self {
         self.save_metadata = save;
@@ -89,8 +183,7 @@ impl YtDlp {
             &["--flat-playlist", "--dump-single-json", "--ignore-errors"],
             url,
         );
-        let output = self.output(command, url, Failure::UnlessOutput).await?;
-        self.items(url, &output).await
+        self.list_output(command, url).await
     }
 
     /// Runs yt-dlp with the configured extra arguments followed by `args`, and returns its
@@ -101,8 +194,7 @@ impl YtDlp {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.output(self.enforcing(args), url, Failure::Always)
-            .await
+        self.output(self.enforcing(args), url).await?.complete()
     }
 
     /// Lists the items behind `url` from a run with `args`, which must include
@@ -114,10 +206,20 @@ impl YtDlp {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self
-            .output(self.enforcing(args), url, Failure::UnlessOutput)
-            .await?;
-        self.items(url, &output).await
+        self.list_output(self.enforcing(args), url).await
+    }
+
+    async fn list_output(&self, command: Command, url: &str) -> Result<Vec<MediaItem>> {
+        let output = self.output(command, url).await?;
+        let items = self.items(url, &output.bytes).await;
+        if items.as_ref().is_ok_and(|list| !list.is_empty()) {
+            if let Some(error) = output.error {
+                self.log_once(&error.to_string());
+            }
+        } else if let Some(error) = output.error {
+            return Err(error);
+        }
+        items
     }
 
     /// Parses yt-dlp JSON metadata into items and saves it when metadata output is enabled.
@@ -125,21 +227,22 @@ impl YtDlp {
         let info: Value = serde_json::from_slice(output)
             .map_err(|err| Error::parse(format!("yt-dlp returned invalid JSON for {url}"), err))?;
 
+        if !info.is_object() {
+            return Err(Error::Source(format!(
+                "yt-dlp returned no metadata for {url}"
+            )));
+        }
         if self.save_metadata {
             let id = info
                 .get("id")
                 .and_then(Value::as_str)
                 .map_or_else(|| "metadata".to_owned(), sanitize);
-            tokio::fs::create_dir_all(&self.download_dir)
+            let directory = self.download_dir.join(".tafrigh-metadata");
+            tokio::fs::create_dir_all(&directory)
                 .await
-                .map_err(|err| {
-                    Error::io(format!("creating {}", self.download_dir.display()), err)
-                })?;
-            let path = self.download_dir.join(format!("{id}.info.json"));
-            let pretty = serde_json::to_vec_pretty(&info).expect("JSON value serializes");
-            tokio::fs::write(&path, pretty)
-                .await
-                .map_err(|err| Error::io(format!("writing {}", path.display()), err))?;
+                .map_err(|e| Error::io(format!("creating {}", directory.display()), e))?;
+            let path = directory.join(format!("{id}.info.json"));
+            files::write_atomic(&path, |sink| Ok(serde_json::to_writer_pretty(sink, &info)?))?;
         }
 
         let mut entries = Vec::new();
@@ -161,10 +264,14 @@ impl YtDlp {
             else {
                 continue;
             };
-            let id = sanitize(id);
-            if !seen.insert(id.clone()) {
+            let extractor = entry
+                .get("extractor_key")
+                .or_else(|| entry.get("extractor"))
+                .and_then(Value::as_str);
+            if !seen.insert((extractor, id, link)) {
                 continue;
             }
+            let id = sanitize(id);
             items.push(MediaItem {
                 id: Arc::from(id.as_str()),
                 title: title.map(Arc::from),
@@ -183,14 +290,21 @@ impl YtDlp {
             Media::File(path) => return Ok(path.clone()),
             Media::Remote { url } => url,
         };
-        if let Some(existing) = self.existing_download(&item.id) {
-            return Ok(existing);
-        }
+
         tokio::fs::create_dir_all(&self.download_dir)
             .await
             .map_err(|err| Error::io(format!("creating {}", self.download_dir.display()), err))?;
-        let template = self.download_dir.join("%(id)s.%(ext)s");
-        let template = template.to_string_lossy();
+        let cache = DownloadCache::new(&self.download_dir, url, &self.args);
+        if let Some(path) = cache.lookup().await {
+            return Ok(path);
+        }
+        // yt-dlp itself reuses files by name. Give it an empty directory on cache misses.
+        let staging = tempfile::tempdir_in(&self.download_dir)
+            .map_err(|e| Error::io("staging audio download", e))?;
+        let template = format!(
+            "{}/%(id)s.%(ext)s",
+            staging.path().to_string_lossy().replace('%', "%%")
+        );
         let command = self.with_defaults(
             &[
                 "-f",
@@ -205,7 +319,7 @@ impl YtDlp {
             ],
             url,
         );
-        let output = self.output(command, url, Failure::UnlessOutput).await?;
+        let output = self.output(command, url).await?.complete()?;
         let stdout = String::from_utf8_lossy(&output);
         let path = stdout
             .lines()
@@ -215,17 +329,29 @@ impl YtDlp {
             .map(PathBuf::from)
             .filter(|path| path.is_file())
             .ok_or_else(|| Error::Source(format!("yt-dlp did not produce a file for {url}")))?;
-        Ok(path)
-    }
-
-    fn existing_download(&self, id: &str) -> Option<PathBuf> {
-        let entries = std::fs::read_dir(&self.download_dir).ok()?;
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|path| path.file_stem().is_some_and(|stem| stem == id) && is_media_path(path))
-            .collect();
-        found.sort();
-        found.into_iter().next()
+        let relative = path
+            .canonicalize()
+            .and_then(|p| {
+                Ok(p.strip_prefix(staging.path().canonicalize()?)
+                    .ok()
+                    .map(Path::to_owned))
+            })
+            .map_err(|e| Error::io("locating downloaded audio", e))?;
+        let Some(relative) = relative else {
+            // Explicit yt-dlp output templates own their own placement and caching.
+            return Ok(path);
+        };
+        let target = self.download_dir.join(relative);
+        let destination = crate::error::task_result(
+            tokio::task::spawn_blocking(move || {
+                // Keep the staged source alive even if the caller cancels a large copy.
+                let _staging = staging;
+                publish_download(&path, &target)
+            })
+            .await,
+        )?;
+        cache.record(&destination).await;
+        Ok(destination)
     }
 
     /// yt-dlp on `url` with `defaults` that the configured extra arguments may override.
@@ -242,9 +368,7 @@ impl YtDlp {
         command
     }
 
-    /// Runs `command` and returns its stdout, logging yt-dlp's warnings. A failed run becomes
-    /// an error carrying yt-dlp's last error line, unless `failure` accepts its output.
-    async fn output(&self, mut command: Command, url: &str, failure: Failure) -> Result<Vec<u8>> {
+    async fn output(&self, mut command: Command, url: &str) -> Result<DownloadOutput> {
         let output = command
             .stdin(Stdio::null())
             .kill_on_drop(true)
@@ -255,20 +379,19 @@ impl YtDlp {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let diagnostics = Diagnostics::parse(&stderr);
         diagnostics.warnings.iter().for_each(|w| self.log_once(w));
-        let accepted = failure == Failure::UnlessOutput && !output.stdout.is_empty();
-        if !output.status.success() && !accepted {
+        let error = (!output.status.success() || !diagnostics.errors.is_empty()).then(|| {
             let message = diagnostics
                 .errors
                 .last()
                 .copied()
                 .or(diagnostics.last_line)
                 .unwrap_or("yt-dlp failed");
-            return Err(Error::Source(format!("{url}: {message}")));
-        }
-        // Partial failures, e.g. unavailable entries of a playlist resolved with
-        // `--ignore-errors`.
-        diagnostics.errors.iter().for_each(|e| self.log_once(e));
-        Ok(output.stdout)
+            Error::Source(format!("{url}: {message}"))
+        });
+        Ok(DownloadOutput {
+            bytes: output.stdout,
+            error,
+        })
     }
 
     fn log_once(&self, message: &str) {
@@ -283,13 +406,18 @@ impl YtDlp {
     }
 }
 
-/// When a yt-dlp run that exited with an error fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Failure {
-    Always,
-    /// Unless it printed something, such as the available entries of a playlist with
-    /// unavailable ones (`--ignore-errors`).
-    UnlessOutput,
+struct DownloadOutput {
+    bytes: Vec<u8>,
+    error: Option<Error>,
+}
+
+impl DownloadOutput {
+    fn complete(self) -> Result<Vec<u8>> {
+        match self.error {
+            Some(e) => Err(e),
+            None => Ok(self.bytes),
+        }
+    }
 }
 
 /// The parts of yt-dlp's stderr worth reporting.
@@ -437,6 +565,146 @@ ERROR: [youtube] b: Video unavailable
         assert!(
             matches!(resolved, Error::ToolUnavailable { .. }),
             "{resolved:?}"
+        );
+    }
+
+    #[test]
+    fn publish_without_links_preserves_existing_files() {
+        for kind in [
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("staged.wav");
+            let target = dir.path().join("talk.wav");
+            let occupied = dir.path().join("talk-2.wav");
+            std::fs::write(&source, b"fresh").unwrap();
+            std::fs::write(&target, b"original").unwrap();
+            std::fs::write(&occupied, b"another").unwrap();
+
+            let published = publish_with(&source, &target, |_, _| Err(kind.into())).unwrap();
+
+            assert_eq!(published, dir.path().join("talk-3.wav"));
+            assert_eq!(std::fs::read(published).unwrap(), b"fresh");
+            assert_eq!(std::fs::read(target).unwrap(), b"original");
+            assert_eq!(std::fs::read(occupied).unwrap(), b"another");
+        }
+    }
+
+    #[test]
+    fn failed_download_copy_removes_only_its_own_partial_file() {
+        use std::io::{ErrorKind, Read};
+
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(ErrorKind::UnexpectedEof.into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("talk.wav");
+        let err = copy_new(b"partial".as_slice().chain(Broken), &path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"existing").unwrap();
+        assert_eq!(
+            copy_new(Broken, &path).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn only_reuse_unchanged_audio_from_the_same_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("talk.1.wav");
+        let new = dir.path().join("fresh.wav");
+        std::fs::write(&file, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        let published = publish_download(&new, &file).unwrap();
+        assert_eq!(published, dir.path().join("talk.1-2.wav"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        let cache = DownloadCache::new(dir.path(), "https://a/talk", &[]);
+        cache.record(&published).await;
+        assert_eq!(
+            cache.lookup().await,
+            Some(published.canonicalize().unwrap())
+        );
+        assert!(
+            DownloadCache::new(dir.path(), "https://b/talk", &[])
+                .lookup()
+                .await
+                .is_none()
+        );
+        std::fs::write(&published, b"bad").unwrap();
+        assert!(cache.lookup().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_preserves_same_named_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("list.info.json");
+        std::fs::write(&transcript, "[]").unwrap();
+        let json = br#"{"id":"list","entries":[]}"#;
+        YtDlp::new(dir.path())
+            .save_metadata(true)
+            .items("https://example.org", json)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(transcript).unwrap(), "[]");
+        let saved = std::fs::read(dir.path().join(".tafrigh-metadata/list.info.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&saved).unwrap()["id"],
+            "list"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn errors_need_usable_playlist_entries() {
+        let yt = YtDlp::new(".").program("sh");
+        for (body, exit) in [
+            ("null", 1),
+            (r#"{"entries":[]}"#, 0),
+            (r#"{"entries":[null]}"#, 1),
+        ] {
+            let script = format!("echo '{body}'; echo 'ERROR: HTTP 404' >&2; exit {exit}");
+            assert!(yt.list(["-c", &script], "url").await.is_err());
+        }
+        assert_eq!(
+            yt.list(["-c", r#"echo '{"entries":[]}'"#], "url")
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            yt.list(
+                [
+                    "-c",
+                    r#"echo '{"entries":[null,{"id":"ok","url":"u"}]}';exit 1"#
+                ],
+                "url"
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_playlist_entries_can_share_a_filename() {
+        let entries = br#"{"entries":[{"id":"a:b","url":"first"},{"id":"a_b","url":"second"},{"id":"a:b","url":"first"}]}"#;
+        let items = YtDlp::new(".").items("list", entries).await.unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.link.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("first"), Some("second")]
         );
     }
 
