@@ -148,8 +148,7 @@ impl Scheduler {
             };
             loop {
                 let (booking, start) = self.book();
-                tokio::time::sleep_until(start).await;
-                match self.start(&booking, start) {
+                match self.start(&booking, start).await {
                     Start::Now(cuts) => {
                         return Slot {
                             booking,
@@ -190,20 +189,28 @@ impl Scheduler {
         (booking, start)
     }
 
-    /// Records that `booking` starts at `start`, unless its token was held after it was booked
-    /// or the limit is reached.
-    fn start(&self, booking: &Booking<'_>, start: Instant) -> Start {
-        let mut state = self.lock();
-        if state.sending >= state.limit.allowed() {
-            return Start::Full;
+    /// Recheck the token after waking. Several bookings can be overdue at once.
+    async fn start(&self, booking: &Booking<'_>, mut start: Instant) -> Start {
+        loop {
+            tokio::time::sleep_until(start).await;
+            let mut state = self.lock();
+            if state.sending >= state.limit.allowed() {
+                return Start::Full;
+            }
+            let token = &mut state.tokens[booking.token];
+            if token.holds != booking.holds {
+                return Start::Held;
+            }
+            let now = Instant::now();
+            if now < token.after_started {
+                start = token.after_started;
+                continue;
+            }
+            token.after_started = now + self.interval;
+            token.next_start = token.next_start.max(token.after_started);
+            state.sending += 1;
+            return Start::Now(state.limit.cuts);
         }
-        let token = &mut state.tokens[booking.token];
-        if token.holds != booking.holds {
-            return Start::Held;
-        }
-        token.after_started = token.after_started.max(start + self.interval);
-        state.sending += 1;
-        Start::Now(state.limit.cuts)
     }
 
     /// Delays the next request on `token`, e.g. after a `Retry-After` response. Requests
@@ -409,6 +416,24 @@ mod tests {
             starts.sort_by_key(|&(token, at)| (at, token));
             starts
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_bookings_are_spaced_from_the_actual_start() {
+        let interval = Duration::from_secs(1);
+        let scheduler = scheduler(1, 3, interval);
+        let _first = scheduler.acquire().await;
+        let mut second = std::pin::pin!(scheduler.acquire());
+        let mut third = std::pin::pin!(scheduler.acquire());
+        assert!(futures::poll!(&mut second).is_pending());
+        assert!(futures::poll!(&mut third).is_pending());
+
+        // Neither booking is polled until both scheduled times have passed.
+        tokio::time::advance(3 * interval).await;
+        let _second = second.await;
+        let started = Instant::now();
+        let _third = third.await;
+        assert_eq!(started.elapsed(), interval);
     }
 
     #[tokio::test(start_paused = true)]

@@ -326,12 +326,17 @@ async fn download_with(
         CacheAccess::Hit(path) => return Ok(path),
         CacheAccess::Miss(writer) => writer,
     };
-    let part = directory.join(format!("{}.part", metadata.filename));
-    let result = download_part(&part, metadata, base_url, progress).await;
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(error);
-    }
+    // Remove legacy partials while holding the lock. A cancelled Tokio operation can
+    // outlive that lock, so each new attempt must own its file and cleanup path.
+    let _ = std::fs::remove_file(directory.join(format!("{}.part", metadata.filename)));
+    let (file, part) = tempfile::NamedTempFile::new_in(directory)?.into_parts();
+    download_part(
+        tokio::fs::File::from_std(file),
+        metadata,
+        base_url,
+        progress,
+    )
+    .await?;
     Ok(writer.publish(&part)?)
 }
 
@@ -361,7 +366,7 @@ async fn lock(path: &Path) -> Result<std::fs::File, ModelDownloadError> {
 }
 
 async fn download_part(
-    part: &Path,
+    mut file: tokio::fs::File,
     metadata: ModelMetadata,
     base_url: &str,
     progress: &(dyn Fn(DownloadProgress) + Send + Sync),
@@ -373,8 +378,6 @@ async fn download_part(
         .build()?;
     let url = format!("{}/{}", base_url.trim_end_matches('/'), metadata.filename);
     let mut response = client.get(url).send().await?.error_for_status()?;
-    // Restart a stale partial file; a completed file is published only after verification.
-    let mut file = tokio::fs::File::create(part).await?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0;
     progress(DownloadProgress {
@@ -489,6 +492,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cancelled_cleanup_cannot_unlink_the_next_download() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).insert_header("content-length", "0"))
+                .mount(&server)
+                .await;
+            let directory = tempfile::tempdir().unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let wait = Mutex::new(Some(wait));
+            let started = tokio::sync::Notify::new();
+            let progress = |_| {
+                // Put a gate ahead of any queued cleanup on the sole blocking worker.
+                let wait = wait.lock().unwrap().take().unwrap();
+                tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)));
+                started.notify_one();
+            };
+            let url = server.uri();
+            tokio::select! {
+                result = download(directory.path(), TEST_MODEL, &url, &progress) => {
+                    assert!(matches!(result, Err(ModelDownloadError::DownloadSize { .. })));
+                }
+                () = started.notified() => {} // Cancel while cleanup is pending.
+            }
+
+            let lock = std::fs::File::open(directory.path().join("tiny.gguf.lock")).unwrap();
+            lock.try_lock().unwrap();
+            let replacement = directory.path().join("tiny.gguf.part");
+            std::fs::write(&replacement, b"abc").unwrap();
+            release.send(()).unwrap();
+            // Drain any operations queued by the cancelled download.
+            tokio::task::spawn_blocking(|| {}).await.unwrap();
+            assert_eq!(std::fs::read(replacement).unwrap(), b"abc");
+        });
+    }
+
     #[tokio::test]
     async fn hash_mismatch_deletes_the_partial_file() {
         let server = MockServer::start().await;
@@ -502,6 +547,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ModelDownloadError::DownloadHash { .. }));
+        // Only the cache lock survives a failed download.
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
         assert!(!directory.path().join("tiny.gguf").exists());
         assert!(!directory.path().join("tiny.gguf.part").exists());
     }
