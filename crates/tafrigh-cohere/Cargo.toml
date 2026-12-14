@@ -1,7 +1,7 @@
 [package]
 name = "tafrigh-cohere"
 description = "Local Cohere Transcribe Arabic and Cohere Transcribe 2.0 recognition for tafrigh through transcribe.cpp."
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,14 +14,14 @@ categories = ["multimedia::audio", "api-bindings"]
 cuda = ["tafrigh-transcribe/cuda"]
 
 [dependencies]
-tafrigh = { path = "../tafrigh", version = "0.7.0", features = ["models"] }
+tafrigh = { path = "../tafrigh", version = "0.7.1", features = ["models"] }
 async-trait.workspace = true
 flate2 = "1.1.10"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
-tafrigh-transcribe = { path = "../tafrigh-transcribe", version = "0.7.0" }
+tafrigh-transcribe = { path = "../tafrigh-transcribe", version = "0.7.1" }
 
 [dev-dependencies]
 anyhow.workspace = true
