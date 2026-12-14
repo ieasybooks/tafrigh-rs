@@ -1,7 +1,7 @@
 //! Silero 6.2.1 speech-timestamp rules applied to frame probabilities.
 //!
-//! [`speech_timestamps`] is a line-by-line port of `get_speech_timestamps` from silero-vad
-//! 6.2.1. [`StreamingTimestamps`] produces identical spans incrementally: a span is emitted as
+//! Based on `get_speech_timestamps` from silero-vad 6.2.1, with continuous speech
+//! preserved across forced cuts. [`StreamingTimestamps`] emits identical spans as
 //! soon as later speech can no longer affect its end padding.
 
 use crate::audio::SAMPLE_RATE;
@@ -87,6 +87,8 @@ struct Machine {
     d: Derived,
     frame: usize,
     triggered: bool,
+    /// First frame of this speech, including any chunks already emitted at the limit.
+    speech_start: i64,
     current_start: Option<i64>,
     temp_end: i64,
     prev_end: i64,
@@ -100,6 +102,7 @@ impl Machine {
             d,
             frame: 0,
             triggered: false,
+            speech_start: 0,
             current_start: None,
             temp_end: 0,
             prev_end: 0,
@@ -135,6 +138,7 @@ impl Machine {
 
         if prob >= d.threshold && !self.triggered {
             self.triggered = true;
+            self.speech_start = current;
             self.current_start = Some(current);
             return;
         }
@@ -175,9 +179,15 @@ impl Machine {
                     self.reset_after_emit();
                 } else {
                     emit(start, current);
-                    self.current_start = None;
+                    // Continue from the split frame while speech is active. If
+                    // already in a pause, do not start a chunk of pure silence.
+                    if self.temp_end == 0 && prob >= d.neg_threshold {
+                        self.current_start = Some(current);
+                    } else {
+                        self.current_start = None;
+                        self.triggered = false;
+                    }
                     self.reset_after_emit();
-                    self.triggered = false;
                     return;
                 }
             }
@@ -195,7 +205,7 @@ impl Machine {
                 return;
             }
             let start = self.current_start.unwrap_or(0);
-            if (self.temp_end - start) as f64 > d.min_speech {
+            if self.temp_end > start && (self.temp_end - self.speech_start) as f64 > d.min_speech {
                 emit(start, self.temp_end);
             }
             self.current_start = None;
@@ -206,7 +216,8 @@ impl Machine {
 
     fn finish(&mut self, audio_len: i64, emit: &mut impl FnMut(i64, i64)) {
         if let Some(start) = self.current_start.take()
-            && (audio_len - start) as f64 > self.d.min_speech
+            && audio_len > start
+            && (audio_len - self.speech_start) as f64 > self.d.min_speech
         {
             emit(start, audio_len);
         }
@@ -221,7 +232,7 @@ fn to_span(start: i64, end: i64) -> SpeechSpan {
 }
 
 /// Computes padded speech spans for a whole recording of `audio_len` samples. The streaming
-/// version must match this line-by-line port of the reference, which tests check.
+/// version must match these spans for every input chunk size.
 #[cfg(test)]
 pub(super) fn speech_timestamps(
     probs: &[f32],
@@ -374,6 +385,64 @@ mod tests {
                 (value + (next() - 0.5) * 0.3).clamp(0.0, 1.0) as f32
             })
             .collect()
+    }
+
+    #[test]
+    fn hard_cut_keeps_the_short_final_continuation() {
+        let params = TimestampParams {
+            threshold: 0.15,
+            min_speech_ms: 500,
+            max_speech_s: 15.0,
+            min_silence_ms: 300,
+            speech_pad_ms: 250,
+            ..Default::default()
+        };
+        let mut stream = StreamingTimestamps::new(&params);
+        let mut spans = Vec::new();
+        let len = 468 * WINDOW_SAMPLES;
+        stream.push(&[1.; 468], &mut spans);
+        stream.finish(len, &mut spans);
+        assert_eq!(spans.last().unwrap().end, len);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].end, spans[1].start);
+    }
+
+    #[test]
+    fn hard_cut_at_silence_does_not_create_an_empty_or_silent_tail() {
+        let params = TimestampParams {
+            max_speech_s: 1.0,
+            speech_pad_ms: 0,
+            ..Default::default()
+        };
+        let mut p = vec![1.; 31];
+        p.extend([0.; 2]);
+        assert_eq!(
+            speech_timestamps(&p, p.len() * WINDOW_SAMPLES, &params),
+            [SpeechSpan {
+                start: 0,
+                end: 31 * WINDOW_SAMPLES
+            }]
+        );
+    }
+
+    #[test]
+    fn hard_cuts_cover_every_frame_until_real_silence() {
+        let params = TimestampParams {
+            max_speech_s: 1.0,
+            speech_pad_ms: 0,
+            ..Default::default()
+        };
+        let mut p = vec![1.; 100];
+        p.extend([0.; 10]);
+        p.extend([1.; 3]); // A separate burst is still too short.
+        let spans = speech_timestamps(&p, p.len() * WINDOW_SAMPLES, &params);
+        let mut end = 0;
+        for span in spans {
+            assert_eq!(span.start, end);
+            assert!((1..=SAMPLE_RATE as usize).contains(&(span.end - span.start)));
+            end = span.end;
+        }
+        assert_eq!(end, 100 * WINDOW_SAMPLES);
     }
 
     #[test]
