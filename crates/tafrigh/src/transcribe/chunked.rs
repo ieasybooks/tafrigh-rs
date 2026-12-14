@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 
 use super::{ChunkRecognizer, Recognition, Transcriber};
 use crate::audio::{
-    AudioChunk, Decoder, Padding, SAMPLE_RATE, duration_to_samples, sample_to_f32,
+    AudioChunk, Decoder, DecoderGuard, Padding, SAMPLE_RATE, duration_to_samples, sample_to_f32,
     samples_to_duration, samples_to_seconds, seconds_to_samples,
 };
 use crate::error::task_result;
@@ -225,6 +225,9 @@ impl FileResults<'_> {
         let fixed = recognizer.fixed_batch_size().unwrap_or(1).clamp(1, limit);
         let mut group = Vec::new();
         let mut inflight = FuturesUnordered::new();
+        // On failure or cancellation this guard stops the decoder before the
+        // producer is joined, even if it is blocked reading the next sample.
+        let mut _decoder_guard = None;
         let mut receiving = true;
         loop {
             while inflight.len() < limit {
@@ -241,6 +244,7 @@ impl FileResults<'_> {
                     self.record(&request, result)?;
                 }
                 message = rx.recv(), if receiving && ready => match message {
+                    Some(Produced::Decoder(guard)) => _decoder_guard = Some(guard),
                     Some(Produced::Chunk(request)) => {
                         let meta = ChunkMeta::of(&request.chunk);
                         self.progress.report(TranscribeEvent::ChunkQueued {
@@ -780,6 +784,7 @@ struct Recognized {
 }
 
 enum Produced {
+    Decoder(DecoderGuard),
     Decoded(f64),
     Chunk(Box<Request>),
     Segmented(usize),
@@ -806,6 +811,7 @@ impl Producer {
         let mut decoded = 0;
         // Wait for room in the channel, so only a few chunks' audio is ever waiting.
         let send = |message| self.tx.blocking_send(message).map_err(|_| Error::Cancelled);
+        send(Produced::Decoder(reader.guard()))?;
         let send_chunk = |request| send(Produced::Chunk(Box::new(request)));
         while reader.read(&mut block, BLOCK_SAMPLES)? > 0 {
             decoded += block.len();
@@ -964,6 +970,59 @@ mod tests {
     impl ChunkRecognizer for NoopRecognizer {
         async fn recognize(&self, _chunk: &AudioChunk) -> Result<Recognition, BoxError> {
             Ok(Recognition::default())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recognition_failure_interrupts_stalled_decoding() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FailAfterRead(Arc<tokio::sync::Notify>);
+
+        #[async_trait::async_trait]
+        impl ChunkRecognizer for FailAfterRead {
+            async fn recognize(&self, _: &AudioChunk) -> Result<Recognition, BoxError> {
+                self.0.notified().await;
+                Err("recognizer failed".into())
+            }
+        }
+
+        // One sample starts recognition. Stall with stdout open, then try
+        // closing it first so the producer instead stalls waiting for exit.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("decoder");
+        for close in ["", "exec 1>&- 2>&-"] {
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\nprintf '\\001\\000'\n{close}\nexec sleep 5\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let decoded = Arc::new(tokio::sync::Notify::new());
+            let engine = ChunkedTranscriber::new(
+                crate::segment::FixedWindows::new(samples_to_duration(1)).unwrap(),
+                FailAfterRead(decoded.clone()),
+                ChunkOptions {
+                    padding: None,
+                    max_in_flight: Some(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_decoder(Decoder::new(&script, "false"));
+            let progress = |event| {
+                if matches!(event, TranscribeEvent::Decoded { .. }) {
+                    decoded.notify_one();
+                }
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                engine.transcribe(Path::new("input"), &progress),
+            )
+            .await
+            .expect("recognition failure waited for the decoder");
+            assert!(matches!(result, Err(Error::Recognition { .. })));
         }
     }
 

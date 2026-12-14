@@ -1,6 +1,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -107,7 +108,7 @@ impl Decoder {
 
         Ok(PcmReader {
             path: path.to_owned(),
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdout,
             stderr: Some(stderr),
             carry: None,
@@ -147,7 +148,7 @@ impl Decoder {
 /// Reading is blocking; use it from a blocking thread.
 pub struct PcmReader {
     path: PathBuf,
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdout: ChildStdout,
     stderr: Option<JoinHandle<String>>,
     carry: Option<u8>,
@@ -155,7 +156,31 @@ pub struct PcmReader {
     finished: bool,
 }
 
+/// Lets the consumer interrupt a blocked pipe read. The reader reaps the child.
+pub(crate) struct DecoderGuard(Weak<Mutex<Child>>);
+
+impl Drop for DecoderGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.upgrade() {
+            let _ = child
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kill();
+        }
+    }
+}
+
 impl PcmReader {
+    pub(crate) fn guard(&self) -> DecoderGuard {
+        DecoderGuard(Arc::downgrade(&self.child))
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Child> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Reads up to `max` samples into `out` (cleared first). Returns `Ok(0)` at end of stream.
     pub fn read(&mut self, out: &mut Vec<i16>, max: usize) -> Result<usize> {
         out.clear();
@@ -175,7 +200,6 @@ impl PcmReader {
             })?;
             filled += read;
             if read == 0 {
-                self.finished = true;
                 self.finish_process()?;
                 return Ok(0);
             }
@@ -197,10 +221,19 @@ impl PcmReader {
     }
 
     fn finish_process(&mut self) -> Result<()> {
-        let status = self
-            .child
-            .wait()
-            .map_err(|err| Error::io("waiting for ffmpeg", err))?;
+        // A decoder may close stdout before exiting. Keep the child accessible
+        // to the guard while waiting, even if both pipes have already closed.
+        let status = loop {
+            if let Some(status) = self
+                .child()
+                .try_wait()
+                .map_err(|err| Error::io("waiting for ffmpeg", err))?
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        self.finished = true;
         let stderr = self
             .stderr
             .take()
@@ -225,8 +258,8 @@ impl PcmReader {
 impl Drop for PcmReader {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = self.child().kill();
+            let _ = self.child().wait();
         }
     }
 }

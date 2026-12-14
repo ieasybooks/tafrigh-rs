@@ -5,6 +5,7 @@ mod padding;
 
 use std::time::Duration;
 
+pub(crate) use decode::DecoderGuard;
 pub use decode::{Decoder, PcmReader};
 pub use padding::{Padding, PaddingFill};
 
