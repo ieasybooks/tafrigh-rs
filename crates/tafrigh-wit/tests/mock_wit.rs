@@ -1408,3 +1408,44 @@ async fn clean_gap_resends_are_authoritative_and_systemic_errors_are_fatal() {
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 }
+
+#[tokio::test]
+async fn only_an_empty_partial_and_completed_silent_retry_confirm_silence() {
+    let empty =
+        ResponseTemplate::new(200).set_body_string(r#"{"type":"PARTIAL_TRANSCRIPTION","text":""}"#);
+    let silent =
+        ResponseTemplate::new(200).set_body_string(r#"{"type":"FINAL_TRANSCRIPTION","text":""}"#);
+    let prefix = ResponseTemplate::new(200).set_body_string(concat!(
+        r#"{"type":"FINAL_TRANSCRIPTION","text":"word","speech":{"tokens":[{"token":"word","start":0,"end":900}]}}"#,
+        r#"{"type":"PARTIAL_TRANSCRIPTION","text":""}"#
+    ));
+    let server = replies(vec![
+        empty.clone(),
+        silent.clone(),
+        prefix,
+        silent.clone(),
+        partial(),
+        empty.clone(),
+        silent.clone(),
+        empty.clone(),
+        empty.clone(),
+        empty,
+    ])
+    .await;
+    let mut cfg = config(&server, &["t"]);
+    cfg.max_attempts = 3;
+    let wit = WitRecognizer::new(cfg).await.unwrap();
+    for (expected, confirmed) in [(1, true), (2, true), (1, false), (1, false)] {
+        let ChunkRecognition::Recovered(parts) = wit.recognize_parts(&chunk(16000)).await.unwrap()
+        else {
+            panic!("expected retry")
+        };
+        assert_eq!(parts.len(), expected);
+        if expected == 2 {
+            assert_eq!(joined_text(parts[0].recognition.as_ref().unwrap()), "word");
+        }
+        let tail = parts.last().unwrap().recognition.as_ref();
+        assert_eq!(tail, confirmed.then_some(&Recognition::default()));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 10);
+}

@@ -239,8 +239,16 @@ impl PcmReader {
             .take()
             .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
-        if status.success() {
+        // With -xerror FFmpeg 6 can stop mid-file, print a decode error and
+        // still exit successfully. Only error-level diagnostics are enabled.
+        if status.success() && stderr.trim().is_empty() {
             return Ok(());
+        }
+        if status.code().is_none() {
+            return Err(Error::io(
+                "ffmpeg was interrupted",
+                std::io::Error::other(status.to_string()),
+            ));
         }
         let message = stderr
             .lines()
@@ -305,6 +313,29 @@ mod tests {
                 Ok(_) => {}
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_pcm_and_an_error_are_not_success_even_with_exit_code_zero() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("decoder");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '\\001\\000'\necho 'bad frame' >&2\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut reader = Decoder::new(script, "false")
+            .open(Path::new("test.mp3"))
+            .unwrap();
+        let mut samples = Vec::new();
+        assert_eq!(reader.read(&mut samples, 16).unwrap(), 1);
+        assert!(
+            matches!(reader.read(&mut samples, 16), Err(Error::Decode { message, .. }) if message.contains("bad frame"))
+        );
     }
 
     #[tokio::test]

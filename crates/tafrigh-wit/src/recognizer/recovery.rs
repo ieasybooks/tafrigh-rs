@@ -24,7 +24,7 @@ impl WitRecognizer {
         let mut parts = Vec::new();
         let mut split = false;
 
-        while let Some(piece) = pending.pop() {
+        while let Some(mut piece) = pending.pop() {
             // Reserve an attempt for the right side of a split.
             let limit = self.config.max_attempts - u32::from(!pending.is_empty());
             let mode = if unfinished == 0 {
@@ -35,13 +35,18 @@ impl WitRecognizer {
             match self.send(&piece.audio(), &mut attempts, limit, mode).await {
                 Ok(answer) if unfinished == 0 => return Ok(ChunkRecognition::Complete(answer)),
                 Ok(answer) => {
-                    // An empty answer after a partial cannot confirm what was said.
-                    parts.push(piece.part((!answer.utterances.is_empty()).then_some(answer)));
+                    let confirmed = !answer.utterances.is_empty() || piece.silence_possible;
+                    parts.push(piece.part(confirmed.then_some(answer)));
                 }
                 Err(WitError::Unfinished(details)) => {
                     unfinished += 1;
                     let remaining = limit - attempts.counted;
-                    let next = if let Some(cut) = piece.prefix_end(&details.confirmed) {
+                    let cut = piece.prefix_end(&details.confirmed);
+                    // A completed silent retry can settle an empty partial. Never
+                    // erase evidence of speech on this piece or either child.
+                    piece.silence_possible &=
+                        details.empty_tail && (details.confirmed.is_empty() || cut.is_some());
+                    let next = if let Some(cut) = cut {
                         let utterances = details
                             .confirmed
                             .into_iter()
@@ -99,6 +104,7 @@ struct Piece<'a> {
     source: usize,
     from: usize,
     to: usize,
+    silence_possible: bool,
 }
 
 impl<'a> Piece<'a> {
@@ -121,6 +127,7 @@ impl<'a> Piece<'a> {
             source,
             from: 0,
             to: source,
+            silence_possible: true,
         })
     }
 

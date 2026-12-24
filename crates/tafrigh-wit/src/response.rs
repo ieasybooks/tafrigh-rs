@@ -104,12 +104,17 @@ pub(crate) fn parse(body: &[u8], recovering: bool) -> Result<Vec<Utterance>, Wit
         })
         .filter(|utterance| !utterance.text.is_empty())
         .collect();
-    if let Some(last) = unfinished {
+    if unfinished.is_some() {
+        // A blank last event must not hide a previous nonempty provisional
+        // transcription of the same unconfirmed audio.
+        let empty_tail = objects.iter().rev().take_while(|v| partial(v)).all(|v| {
+            v["text"]
+                .as_str()
+                .is_some_and(|text| text.trim().is_empty())
+        });
         return Err(WitError::Unfinished(crate::Unfinished {
             confirmed,
-            empty_tail: last["text"]
-                .as_str()
-                .is_some_and(|text| text.trim().is_empty()),
+            empty_tail,
         }));
     }
     Ok(confirmed)
@@ -219,6 +224,11 @@ mod tests {
         for (body, finals, empty) in [
             (r#"{"type":"PARTIAL_TRANSCRIPTION","text":""}"#, 0, true),
             (r#"{"text":"private","is_final":false}"#, 0, false),
+            (
+                r#"{"text":"private","is_final":false}{"text":"","is_final":false}"#,
+                0,
+                false,
+            ),
             (
                 r#"{"text":"secret","is_final":true}{"text":"private","is_final":false}"#,
                 1,
