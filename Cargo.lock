@@ -2258,7 +2258,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-audar"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "tafrigh",
@@ -2294,7 +2294,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-cli"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "indicatif",
@@ -2315,7 +2315,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-cohere"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-llama"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "bindgen",
  "cmake",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-tinyasr"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "flate2",
@@ -2365,11 +2365,11 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-tinyasr-runtime"
-version = "0.7.1"
+version = "0.8.0"
 
 [[package]]
 name = "tafrigh-transcribe"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "cmake",
  "diffy",
@@ -2386,7 +2386,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-wit"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "tafrigh-youtube"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "serde",
