@@ -750,3 +750,193 @@ async fn audio_limits_depend_on_the_endpoint() {
     let err = build(speech, 19).await.err().unwrap();
     assert!(err.to_string().contains("20s limit"), "{err}");
 }
+
+fn partial() -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_string(r#"{"type":"PARTIAL_TRANSCRIPTION","text":"never publish"}"#)
+}
+
+async fn replies(responses: Vec<ResponseTemplate>) -> MockServer {
+    let server = MockServer::start().await;
+    let index = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &Request| {
+            responses
+                .get(index.fetch_add(1, Ordering::SeqCst))
+                .cloned()
+                .unwrap_or_else(|| ResponseTemplate::new(418))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn recovery_keeps_finals_and_sends_only_the_padded_tail_as_wav() {
+    let unfinished = concat!(
+        r#"{"type":"FINAL_TRANSCRIPTION","text":"first","speech":{"tokens":[{"token":"first","start":500,"end":1500}]}}"#,
+        r#"{"type":"PARTIAL_TRANSCRIPTION","text":"never publish"}"#
+    );
+    let server = replies(vec![
+        ResponseTemplate::new(200).set_body_string(unfinished),
+        dictation("last"),
+    ])
+    .await;
+    let mut cfg = config(&server, &["t"]);
+    cfg.audio_format = AudioFormat::Opus;
+    let wit = WitRecognizer::new(cfg).await.unwrap();
+    let mut input = chunk(4 * 16000);
+    input.lead_in = 0.5;
+    input.end = 4.0;
+    let parts = wit.recognize_parts(&input).await.unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].start, parts[0].end), (1.0, 2.0));
+    assert_eq!((parts[1].start, parts[1].end), (2.0, 4.0));
+    assert_eq!(joined_text(parts[0].recognition.as_ref().unwrap()), "first");
+    assert_eq!(joined_text(parts[1].recognition.as_ref().unwrap()), "last");
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].headers["content-type"], "audio/opus");
+    assert_eq!(&calls[0].body[..4], b"OggS");
+    assert_eq!(calls[1].headers["content-type"], "audio/wav");
+    assert_eq!(&calls[1].body[..4], b"RIFF");
+    assert_eq!(calls[1].body.len(), 44 + 3 * 32000);
+    assert!(calls[1].body[44..44 + 16000].iter().all(|b| *b == 0));
+}
+
+#[tokio::test]
+async fn recovery_bisects_once_and_reserves_the_last_attempt_for_the_right_side() {
+    let server = replies(vec![
+        partial(),
+        partial(),
+        partial(),
+        partial(),
+        dictation("right"),
+    ])
+    .await;
+    let wit = WitRecognizer::new(config(&server, &["t"])).await.unwrap();
+    let parts = wit.recognize_parts(&chunk(4 * 16000)).await.unwrap();
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|r| (r.body.len() - 44) / 32000)
+            .collect::<Vec<_>>(),
+        [4, 4, 2, 2, 2]
+    );
+    assert_eq!(parts.len(), 2);
+    assert_eq!((parts[0].start, parts[0].end), (1.0, 3.0));
+    assert!(parts[0].recognition.is_none());
+    assert_eq!((parts[1].start, parts[1].end), (3.0, 5.0));
+    assert_eq!(joined_text(parts[1].recognition.as_ref().unwrap()), "right");
+}
+
+#[tokio::test]
+async fn recovery_never_swallows_systemic_errors_or_malformed_responses() {
+    for failure in [
+        ResponseTemplate::new(403),
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_string("{"),
+    ] {
+        let server = replies(vec![partial(), failure]).await;
+        let mut cfg = config(&server, &["t"]);
+        cfg.max_attempts = 2;
+        let wit = WitRecognizer::new(cfg).await.unwrap();
+        wit.recognize_parts(&chunk(16000)).await.unwrap_err();
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn recovery_distinguishes_silence_from_unfinished_audio_and_honors_rate_limits() {
+    let empty =
+        ResponseTemplate::new(200).set_body_string(r#"{"type":"FINAL_TRANSCRIPTION","text":""}"#);
+    let server = replies(vec![
+        empty.clone(),
+        ResponseTemplate::new(429).insert_header("retry-after", "0"),
+        partial(),
+        empty,
+    ])
+    .await;
+    let mut cfg = config(&server, &["t"]);
+    cfg.max_attempts = 2;
+    let wit = WitRecognizer::new(cfg).await.unwrap();
+    let input = chunk(16000);
+    let silent = wit.recognize_parts(&input).await.unwrap();
+    assert_eq!(silent[0].recognition.as_ref().unwrap().utterances, []);
+    let missing = wit.recognize_parts(&input).await.unwrap();
+    assert!(missing[0].recognition.is_none());
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn recovery_does_not_change_strict_recognition() {
+    let server = replies(vec![partial(); 5]).await;
+    let wit = WitRecognizer::new(config(&server, &["t"])).await.unwrap();
+    let err = wit.recognize(&chunk(4 * 16000)).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<WitError>(),
+        Some(WitError::Unfinished(_))
+    ));
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls.iter().all(|r| r.body == calls[0].body));
+}
+
+#[tokio::test]
+async fn failed_gap_resend_splits_the_parent_once_and_reports_the_missing_range() {
+    let reply = dictation_stream(&[("before", 0, 1000), ("after", 9000, 11000)]);
+    let server = replies(vec![reply, partial()]).await;
+    let mut cfg = config(&server, &["t"]);
+    cfg.max_attempts = 1;
+    let wit = Arc::new(WitRecognizer::new(cfg).await.unwrap());
+    let engine = ChunkedTranscriber::new(
+        tafrigh::segment::FixedWindows::new(Duration::from_secs(11)).unwrap(),
+        wit,
+        ChunkOptions {
+            padding: None,
+            resend_gaps: Some(Duration::from_secs(1)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let events = Mutex::new(Vec::new());
+    let transcript = engine
+        .transcribe_with_gaps(&wav_fixture(), &|event| events.lock().unwrap().push(event))
+        .await
+        .unwrap();
+    assert_eq!(
+        transcript
+            .segments
+            .iter()
+            .map(|s| (&*s.text, s.start, s.end))
+            .collect::<Vec<_>>(),
+        [("before", 0.0, 1.0), ("after", 9.0, 11.0)]
+    );
+    assert_eq!(
+        transcript.gaps,
+        [tafrigh::RecognitionGap {
+            index: 0,
+            start: 1.0,
+            end: 9.0,
+            resend: true
+        }]
+    );
+    assert_eq!(transcript.speech_duration, Duration::from_secs(11));
+    assert_eq!(transcript.unresolved_duration, Duration::from_secs(8));
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, TranscribeEvent::Unresolved(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, TranscribeEvent::ChunkRecognized { .. }))
+            .count(),
+        1
+    );
+}

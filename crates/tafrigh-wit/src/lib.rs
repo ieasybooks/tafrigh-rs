@@ -21,10 +21,11 @@ mod config;
 mod error;
 mod language;
 mod recognizer;
+mod recovery;
 mod response;
 mod scheduler;
 
 pub use audio::AudioFormat;
 pub use config::{Endpoint, WitConfig};
-pub use error::WitError;
+pub use error::{Unfinished, WitError};
 pub use recognizer::WitRecognizer;

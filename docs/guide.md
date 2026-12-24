@@ -425,6 +425,10 @@ let segments = transcriber.transcribe("lecture.mp3".as_ref(), &NoProgress).await
 
 To process files, folders and URLs into transcript files, use `tafrigh::Tafrigh::builder`. The library writes flat output into the current directory by default; use `.output_mode(OutputMode::TreeToTree(dir))`, `OutputMode::Flat(dir)` or `OutputMode::SideBySide` to choose another layout, `.output(OutputWriter::new().formats([BuiltinFormat::Srt]))` to choose formats, and `.recursive(true)` to include subdirectories.
 
+Applications able to clearly mark missing speech can opt in with `transcriber.transcribe_with_gaps(media, &progress).await?`. Its result contains confirmed `segments`, source-ordered `gaps` (including unfinished gap resends), and the total and unresolved durations of detected speech. Check the gaps before publishing any output. Recovery requires `OnChunkError::Abort`. The regular `transcribe` method and CLI keep their existing error policy.
+
+If a Wit stream ends in a provisional transcription, recovery keeps final utterances with a reliable word boundary and retries the remaining audio as WAV. Without reliable timings it retries the entire request. After repeated unfinished responses, it may split a stretch of at least two seconds once if each half can get an attempt. These requests share the original attempt and rate-limit budgets. Provisional text is never used. Authentication, network, decoding and malformed-response errors still fail the file when retries are exhausted.
+
 Custom chunk recognizers declare whether their results carry word timings through `ChunkRecognizer::word_timings()` (true by default). `ChunkOptions::resend_gaps` resends speech a recognizer skipped, which needs word timings; it is off by default, and the CLI turns it on for Wit. Untimed text becomes one segment covering its chunk.
 
 The `tafrigh-cohere` library recognizes Arabic (`ar`, the default) or English (`en`) locally with Cohere Transcribe Arabic 07-2026, 2.0 or 2.0 Nano. Select a variant or load a local `.gguf` file and pair it with the same core pipeline.
