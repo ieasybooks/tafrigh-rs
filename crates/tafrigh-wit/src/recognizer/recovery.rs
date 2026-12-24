@@ -2,24 +2,25 @@
 //! codec or parse error still fails the request.
 
 use tafrigh::audio::{AudioChunk, SAMPLE_RATE};
-use tafrigh::{ChunkRecognizer, Recognition, RecognitionPart, Utterance};
+use tafrigh::{ChunkRecognition, Recognition, RecognitionPart, Utterance};
 
-use crate::recognizer::Attempts;
+use super::{Attempts, StreamMode};
 use crate::{WitError, WitRecognizer};
 
 impl WitRecognizer {
-    pub(crate) async fn recover(
+    pub(super) async fn recover(
         &self,
         original: &AudioChunk,
-    ) -> Result<Vec<RecognitionPart>, WitError> {
+    ) -> Result<ChunkRecognition, WitError> {
         if !original.start.is_finite()
             || !original.end.is_finite()
             || !original.lead_in.is_finite()
             || original.lead_in < 0.0
-            || original.end <= original.start
+            || original.start < 0.0
+            || source_samples(original) == 0
             || samples(original.lead_in).saturating_add(source_samples(original))
                 > original.samples.len()
-            || original.audio_duration() > self.max_audio_duration().unwrap_or_default()
+            || original.audio_duration() > self.config.audio_limit()
         {
             return Err(WitError::Config("invalid recovery chunk bounds".into()));
         }
@@ -33,9 +34,15 @@ impl WitRecognizer {
         loop {
             // Reserve an attempt for the other half. Do not give either half its
             // own fresh retry budget, even when the first request was throttled.
-            let limit = self.attempts() - u32::from(right.is_some());
-            match self.send(&current, &mut attempts, limit, true).await {
-                Ok(answer) if !answer.utterances.is_empty() || unfinished == 0 => {
+            let limit = self.config.max_attempts - u32::from(right.is_some());
+            let mode = if unfinished == 0 {
+                StreamMode::Recover
+            } else {
+                StreamMode::RetryWav
+            };
+            match self.send(&current, &mut attempts, limit, mode).await {
+                Ok(answer) if unfinished == 0 => return Ok(ChunkRecognition::Complete(answer)),
+                Ok(answer) if !answer.utterances.is_empty() => {
                     parts.push(RecognitionPart::complete(&current, answer));
                 }
                 Ok(_) => {
@@ -72,7 +79,8 @@ impl WitRecognizer {
                     if remaining == 0 {
                         parts.push(missing(&current));
                     } else {
-                        self.wait_to_retry(attempts.counted).await;
+                        self.wait_to_retry(original.index, attempts.counted, "unfinished stream")
+                            .await;
                         continue;
                     }
                 }
@@ -81,16 +89,14 @@ impl WitRecognizer {
             let Some(next) = right.take() else { break };
             current = next;
         }
-        if unfinished > 0 {
-            tracing::info!(
-                chunk = original.index,
-                attempts = attempts.counted,
-                split,
-                unresolved = parts.iter().filter(|p| p.recognition.is_none()).count(),
-                "Wit recovery finished"
-            );
-        }
-        Ok(parts)
+        tracing::info!(
+            chunk = original.index,
+            attempts = attempts.counted,
+            split,
+            unresolved = parts.iter().filter(|p| p.recognition.is_none()).count(),
+            "Wit recovery finished"
+        );
+        Ok(ChunkRecognition::Recovered(parts))
     }
 }
 
@@ -139,9 +145,9 @@ fn divide(chunk: &AudioChunk, cut: usize) -> (AudioChunk, AudioChunk) {
     let source = source_samples(chunk);
     let middle = chunk.start + cut as f64 / f64::from(SAMPLE_RATE);
     let part = |start, end, from, to| {
-        let mut samples = vec![0; lead];
+        let mut samples = chunk.samples[..lead].to_vec();
         samples.extend_from_slice(&chunk.samples[lead + from..lead + to]);
-        samples.resize(lead + to - from + (chunk.samples.len() - lead - source), 0);
+        samples.extend_from_slice(&chunk.samples[lead + source..]);
         AudioChunk {
             index: chunk.index,
             start,

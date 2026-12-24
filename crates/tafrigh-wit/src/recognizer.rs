@@ -1,3 +1,5 @@
+mod recovery;
+
 use std::fmt;
 use std::num::NonZero;
 use std::time::{Duration, Instant};
@@ -5,7 +7,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER};
 use tafrigh::audio::AudioChunk;
-use tafrigh::{BoxError, ChunkRecognizer, Recognition, RecognitionPart, Utterance};
+use tafrigh::{BoxError, ChunkRecognition, ChunkRecognizer, Recognition, Utterance};
 use tokio::sync::Semaphore;
 
 use crate::scheduler::Scheduler;
@@ -113,8 +115,8 @@ impl WitRecognizer {
     }
 
     /// The chunk's audio in the configured format.
-    async fn body(&self, chunk: &AudioChunk) -> Result<Vec<u8>, WitError> {
-        match self.config.audio_format {
+    async fn body(&self, chunk: &AudioChunk, format: AudioFormat) -> Result<Vec<u8>, WitError> {
+        match format {
             AudioFormat::Wav => Ok(chunk.wav_bytes()),
             AudioFormat::Opus => {
                 let _encoder = self
@@ -136,7 +138,7 @@ impl WitRecognizer {
         exponential.mul_f64(rand::random_range(0.75..=1.25))
     }
 
-    pub(crate) fn normalize(&self, mut utterance: Utterance) -> Utterance {
+    fn normalize(&self, mut utterance: Utterance) -> Utterance {
         utterance.text = language::normalize(&self.language, &utterance.text);
         for word in &mut utterance.words {
             word.text = language::normalize(&self.language, &word.text);
@@ -148,28 +150,31 @@ impl WitRecognizer {
 /// All requests for a source chunk, including its shorter recovery requests,
 /// share the same retry and rate-limit budgets.
 #[derive(Default)]
-pub(crate) struct Attempts {
-    pub(crate) counted: u32,
+struct Attempts {
+    counted: u32,
     limited: u32,
 }
 
-impl WitRecognizer {
-    pub(crate) fn attempts(&self) -> u32 {
-        self.config.max_attempts
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    Strict,
+    Recover,
+    RetryWav,
+}
 
-    pub(crate) async fn send(
+impl WitRecognizer {
+    async fn send(
         &self,
         chunk: &AudioChunk,
         attempts: &mut Attempts,
         limit: u32,
-        recover: bool,
+        mode: StreamMode,
     ) -> Result<Recognition, WitError> {
-        let (body, format) = if recover && attempts.counted > 0 {
-            (chunk.wav_bytes(), AudioFormat::Wav)
-        } else {
-            (self.body(chunk).await?, self.config.audio_format)
+        let format = match mode {
+            StreamMode::Strict | StreamMode::Recover => self.config.audio_format,
+            StreamMode::RetryWav => AudioFormat::Wav,
         };
+        let body = self.body(chunk, format).await?;
         let timeout = self.config.timeout_for(chunk.audio_duration());
         loop {
             let slot = self.scheduler.acquire().await;
@@ -240,7 +245,7 @@ impl WitRecognizer {
                     empty_tail = details.empty_tail,
                     "unfinished Wit stream"
                 );
-                if recover {
+                if mode != StreamMode::Strict {
                     return Err(err);
                 }
             }
@@ -251,18 +256,17 @@ impl WitRecognizer {
                 self.scheduler.hold(slot.token(), delay);
             }
             drop(slot);
-            let delay = self.backoff(attempt);
-            tracing::debug!(
-                "chunk #{} attempt {attempt} failed: {}; retrying in {delay:.1?}",
-                chunk.index,
-                failure(&err)
-            );
-            tokio::time::sleep(delay).await;
+            self.wait_to_retry(chunk.index, attempt, &failure(&err))
+                .await;
         }
     }
 
-    pub(crate) async fn wait_to_retry(&self, attempt: u32) {
-        tokio::time::sleep(self.backoff(attempt)).await;
+    async fn wait_to_retry(&self, index: usize, attempt: u32, reason: &str) {
+        let delay = self.backoff(attempt);
+        tracing::debug!(
+            "chunk #{index} attempt {attempt} failed: {reason}; retrying in {delay:.1?}"
+        );
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -270,11 +274,16 @@ impl WitRecognizer {
 impl ChunkRecognizer for WitRecognizer {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         Ok(self
-            .send(chunk, &mut Attempts::default(), self.attempts(), false)
+            .send(
+                chunk,
+                &mut Attempts::default(),
+                self.config.max_attempts,
+                StreamMode::Strict,
+            )
             .await?)
     }
 
-    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<Vec<RecognitionPart>, BoxError> {
+    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<ChunkRecognition, BoxError> {
         Ok(self.recover(chunk).await?)
     }
 

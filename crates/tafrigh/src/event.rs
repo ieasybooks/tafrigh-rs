@@ -78,7 +78,8 @@ pub enum TranscribeEvent {
         error: Arc<dyn std::error::Error + Send + Sync>,
     },
     /// An unresolved interval in opt-in recovery mode. This does not advance
-    /// the chunk count, including when the interval came from a gap resend.
+    /// the chunk count. Original gaps precede the parent’s one `ChunkRecognized`
+    /// event, even when no text survived. Resend gaps arrive after that event.
     Unresolved(crate::RecognitionGap),
     /// All audio was decoded and segmented. The pipeline starts the next item on it.
     Segmented {

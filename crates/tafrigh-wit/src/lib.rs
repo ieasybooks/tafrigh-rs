@@ -21,7 +21,6 @@ mod config;
 mod error;
 mod language;
 mod recognizer;
-mod recovery;
 mod response;
 mod scheduler;
 

@@ -29,7 +29,16 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
                     .map_or_else(|| error.to_string(), str::to_owned),
             });
         }
-        if value.get("text").is_some() {
+        if value.get("text").is_some()
+            || value["type"] == FINAL_TRANSCRIPTION
+            || value["type"] == "PARTIAL_TRANSCRIPTION"
+            || value["is_final"] == false
+        {
+            if !value["text"].is_string() {
+                return Err(WitError::InvalidResponse(
+                    "transcription has no text string".into(),
+                ));
+            }
             objects.push(value);
         }
     }
@@ -72,7 +81,15 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
             words: object
                 .pointer("/speech/tokens")
                 .and_then(Value::as_array)
-                .map(|tokens| tokens.iter().filter_map(word).collect())
+                .and_then(|tokens| {
+                    // A missing final token must not move the recovery cut into
+                    // speech that the same utterance has already confirmed.
+                    if unfinished.is_some() {
+                        tokens.iter().map(word).collect()
+                    } else {
+                        Some(tokens.iter().filter_map(word).collect())
+                    }
+                })
                 .unwrap_or_default(),
         })
         .filter(|utterance| !utterance.text.is_empty())
@@ -156,21 +173,15 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_streams_are_retryable() {
-        for body in [
-            r#"{"type":"PARTIAL_TRANSCRIPTION","text":"unfinished"}"#,
-            r#"{"text":"a","is_final":true}{"text":"b","is_final":false}"#,
-            r#"{"type":"FINAL_TRANSCRIPTION","text":"a"}{"type":"PARTIAL_TRANSCRIPTION","text":"b"}"#,
-        ] {
-            assert!(parse(body.as_bytes()).unwrap_err().is_retryable());
-        }
-    }
-
-    #[test]
     fn unfinished_streams_retain_only_confirmed_speech_and_redact_diagnostics() {
         for (body, finals, empty) in [
             (r#"{"type":"PARTIAL_TRANSCRIPTION","text":""}"#, 0, true),
             (r#"{"text":"private","is_final":false}"#, 0, false),
+            (
+                r#"{"text":"secret","is_final":true}{"text":"private","is_final":false}"#,
+                1,
+                false,
+            ),
             (
                 r#"{"type":"FINAL_TRANSCRIPTION","text":"secret"}{"type":"PARTIAL_TRANSCRIPTION","text":"private"}"#,
                 1,

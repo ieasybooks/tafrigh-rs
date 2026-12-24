@@ -59,11 +59,8 @@ pub trait ChunkRecognizer: Send + Sync {
     /// Recognize a request for [`ChunkedTranscriber::transcribe_with_gaps`].
     /// The parts must partition the unpadded source interval, in order. A missing
     /// part denotes a local recognition failure. Systemic errors must still be errors.
-    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<Vec<RecognitionPart>, BoxError> {
-        Ok(vec![RecognitionPart::complete(
-            chunk,
-            self.recognize(chunk).await?,
-        )])
+    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<ChunkRecognition, BoxError> {
+        self.recognize(chunk).await.map(ChunkRecognition::Complete)
     }
 
     /// Group this many consecutive chunks per recording. None lets the recognizer
@@ -95,6 +92,16 @@ pub trait ChunkRecognizer: Send + Sync {
     fn max_in_flight(&self) -> usize {
         1
     }
+}
+
+/// Whether an answer is eligible for the usual missed-speech resends.
+#[derive(Debug, Clone)]
+pub enum ChunkRecognition {
+    /// A regular answer, including genuine silence.
+    Complete(Recognition),
+    /// The recognizer already retried unfinished speech. Further missed speech
+    /// is reported as gaps without starting a new retry budget.
+    Recovered(Vec<RecognitionPart>),
 }
 
 /// One part of a recognition request, in absolute source seconds.
@@ -208,7 +215,7 @@ impl<T: ChunkRecognizer + ?Sized> ChunkRecognizer for std::sync::Arc<T> {
         (**self).recognize(chunk).await
     }
 
-    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<Vec<RecognitionPart>, BoxError> {
+    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<ChunkRecognition, BoxError> {
         (**self).recognize_parts(chunk).await
     }
 
