@@ -414,7 +414,8 @@ impl Transcriber for ChunkedTranscriber {
 
 impl ChunkedTranscriber {
     /// Opt in to recognizer-specific recovery and receive unresolved intervals
-    /// alongside the confirmed segments. A failed resend is also represented.
+    /// alongside the confirmed segments. An unfinished resend can leave gaps.
+    /// A cleanly completed resend is authoritative, even if it returns silence.
     /// Batch-only recognizers retain their normal batch behavior. Unhandled
     /// errors are fatal, so this cannot be combined with indiscriminate skipping.
     pub async fn transcribe_with_gaps(
@@ -618,6 +619,12 @@ fn word_ranges(segments: &[Segment]) -> impl Iterator<Item = (usize, usize)> {
 }
 
 fn validate_parts(chunk: &AudioChunk, parts: &[RecognitionPart]) -> Result<()> {
+    let invalid = |reason: &'static str| Error::Recognition {
+        index: chunk.index,
+        start: chunk.start,
+        end: chunk.end,
+        source: reason.into(),
+    };
     let mut next = chunk.start;
     for part in parts {
         if !part.start.is_finite()
@@ -627,14 +634,12 @@ fn validate_parts(chunk: &AudioChunk, parts: &[RecognitionPart]) -> Result<()> {
             || !part.lead_in.is_finite()
             || part.lead_in < 0.0
         {
-            return Err(Error::Config("invalid recognition part boundaries".into()));
+            return Err(invalid("invalid recognition part boundaries"));
         }
         next = part.end;
     }
     if parts.is_empty() || next.total_cmp(&chunk.end).is_ne() {
-        return Err(Error::Config(
-            "recognition parts do not cover the request".into(),
-        ));
+        return Err(invalid("recognition parts do not cover the request"));
     }
     Ok(())
 }
@@ -655,6 +660,16 @@ async fn recognize(
     (request, result)
 }
 
+fn speech_inside(speech: &[SpeechSpan], region: SpeechSpan) -> impl Iterator<Item = SpeechSpan> {
+    speech
+        .iter()
+        .map(move |span| SpeechSpan {
+            start: span.start.max(region.start),
+            end: span.end.min(region.end),
+        })
+        .filter(|span| !span.is_empty())
+}
+
 impl Request {
     fn new(
         index: usize,
@@ -662,12 +677,19 @@ impl Request {
         audio: &[i16],
         padding: Option<Padding>,
         kind: RequestKind,
-        speech: Vec<SpeechSpan>,
+        speech: &[SpeechSpan],
     ) -> Self {
         let (samples, lead) = match padding {
             Some(padding) => padding.apply_samples(audio, index as u64),
             None => (audio.to_vec(), 0),
         };
+        // A custom segmenter can report a span past EOF. Keep both timestamps
+        // and speech coverage within the available PCM, excluding either pad.
+        let source = SpeechSpan {
+            start: source.start,
+            end: source.start + audio.len(),
+        };
+        let speech = speech_inside(speech, source).collect();
         Self {
             chunk: AudioChunk {
                 index,
@@ -676,12 +698,7 @@ impl Request {
                 lead_in: samples_to_seconds(lead),
                 samples,
             },
-            // A custom segmenter can report a span past EOF. Resends may only
-            // slice the PCM that was actually present, excluding either pad.
-            source: SpeechSpan {
-                start: source.start,
-                end: source.start + audio.len(),
-            },
+            source,
             lead,
             kind,
             speech,
@@ -721,17 +738,26 @@ impl Request {
                 lead_in: part.lead_in,
                 ..meta
             };
+            let interval = SpeechSpan {
+                start: seconds_to_samples(part.start),
+                end: seconds_to_samples(part.end),
+            };
             if let Some(answer) = part.recognition {
                 let recognized = bounds.recognized(answer);
-                if recognized.timed {
+                if recognized.timed && !recognized.segments.is_empty() {
                     accounted.extend(word_ranges(&recognized.segments));
                 } else {
-                    accounted.push((seconds_to_samples(part.start), seconds_to_samples(part.end)));
+                    accounted.push((interval.start, interval.end));
                 }
                 segments.extend(recognized.segments.into_iter().map(|s| (meta.index, s)));
             } else {
-                gaps.push(gap(part.start, part.end));
-                accounted.push((seconds_to_samples(part.start), seconds_to_samples(part.end)));
+                for span in speech_inside(&self.speech, interval) {
+                    gaps.push(gap(
+                        samples_to_seconds(span.start),
+                        samples_to_seconds(span.end),
+                    ));
+                }
+                accounted.push((interval.start, interval.end));
             }
         }
         if let Some(min_gap) = threshold {
@@ -742,6 +768,7 @@ impl Request {
                 gaps.push(gap(start, end));
             }
         }
+        gaps.sort_by(|a, b| a.start.total_cmp(&b.start));
         Ok((
             segments.into_iter().map(|(_, segment)| segment).collect(),
             gaps,
@@ -774,15 +801,7 @@ impl Request {
 
         let mut missed = Vec::new();
         for gap in gaps {
-            let parts: Vec<SpeechSpan> = self
-                .speech
-                .iter()
-                .map(|span| SpeechSpan {
-                    start: span.start.max(gap.start),
-                    end: span.end.min(gap.end),
-                })
-                .filter(|part| !part.is_empty())
-                .collect();
+            let parts: Vec<_> = speech_inside(&self.speech, gap).collect();
             let (Some(head), Some(tail)) = (parts.first(), parts.last()) else {
                 continue;
             };
@@ -816,11 +835,7 @@ impl Request {
             audio,
             padding,
             RequestKind::Resend,
-            self.speech
-                .iter()
-                .copied()
-                .filter(|span| span.end > start && span.start < end)
-                .collect(),
+            &self.speech,
         )
     }
 }
@@ -1052,7 +1067,7 @@ impl Chunker {
                     None => Some(SpeechGroup::single(piece)),
                 };
                 if let Some(group) = group {
-                    send(self.request(group))?;
+                    send(self.request(&group))?;
                 }
             }
         }
@@ -1062,7 +1077,7 @@ impl Chunker {
     /// The request for the chunk the merger was still growing when the recording ended.
     fn finish(&mut self) -> Option<Request> {
         let group = self.merger.as_mut()?.finish()?;
-        Some(self.request(group))
+        Some(self.request(&group))
     }
 
     /// Flush a group that cannot grow before discarding the audio it needs.
@@ -1071,7 +1086,7 @@ impl Chunker {
             .merger
             .as_mut()
             .and_then(|merger| merger.advance(sample));
-        let request = finished.map(|group| self.request(group));
+        let request = finished.map(|group| self.request(&group));
         let keep = self
             .merger
             .as_ref()
@@ -1082,7 +1097,7 @@ impl Chunker {
     }
 
     /// The request for the merged interval and its individual speech spans.
-    fn request(&mut self, group: SpeechGroup) -> Request {
+    fn request(&mut self, group: &SpeechGroup) -> Request {
         let index = self.chunks;
         self.chunks += 1;
         Request::new(
@@ -1091,7 +1106,7 @@ impl Chunker {
             self.pcm.slice(group.span),
             self.padding,
             RequestKind::Chunk,
-            group.parts,
+            &group.parts,
         )
     }
 }
@@ -1538,10 +1553,10 @@ mod tests {
             &audio,
             Some(Padding::silence(samples_to_duration(lead))),
             RequestKind::Chunk,
-            speech
+            &speech
                 .iter()
                 .map(|&(start, end)| SpeechSpan { start, end })
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -1557,6 +1572,114 @@ mod tests {
 
     fn span(start: usize, end: usize) -> SpeechSpan {
         SpeechSpan { start, end }
+    }
+
+    fn part(start: f64, end: f64, recognition: Option<Recognition>) -> RecognitionPart {
+        RecognitionPart {
+            start,
+            end,
+            lead_in: 0.0,
+            recognition,
+        }
+    }
+
+    #[test]
+    fn missing_parts_report_only_detected_speech_and_keep_confirmed_silence() {
+        let merged = request(0, 10 * S, 0, &[(0, 2 * S), (8 * S, 10 * S)]);
+        let threshold = Some(Duration::from_secs(1));
+        let parts = vec![
+            part(0., 2., Some(Recognition::text("first"))),
+            part(2., 6., None),
+            part(6., 10., Some(Recognition::default())),
+        ];
+        let (segments, gaps) = merged.recovered(parts, threshold).unwrap();
+        assert_eq!(gaps, []);
+        assert_eq!(segments[0].text, "first");
+        let parts = vec![
+            part(0., 1., Some(Recognition::text("first"))),
+            part(1., 9., None),
+            part(9., 10., Some(Recognition::text("last"))),
+        ];
+        let (_, gaps) = merged.recovered(parts, threshold).unwrap();
+        assert_eq!(
+            gaps.iter().map(|g| (g.start, g.end)).collect::<Vec<_>>(),
+            [(1., 2.), (8., 9.)]
+        );
+        let result = Recovery {
+            speech: merged.speech,
+            gaps,
+        }
+        .finish(Vec::new());
+        assert_eq!(result.speech_duration, Duration::from_secs(4));
+        assert_eq!(result.unresolved_duration, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn custom_spans_and_resends_stay_within_real_audio() {
+        let source = span(S, 5 * S);
+        let request = Request::new(
+            3,
+            source,
+            &vec![0; 2 * S],
+            Some(Padding::silence(Duration::from_secs(1))),
+            RequestKind::Chunk,
+            &[source],
+        );
+        assert_eq!((request.chunk.start, request.chunk.end), (1., 3.));
+        assert_eq!(request.speech, [span(S, 3 * S)]);
+        let resend = request.resend(span(2 * S, 4 * S), None);
+        assert_eq!(resend.speech, [span(2 * S, 3 * S)]);
+        assert_eq!(resend.chunk.samples.len(), S);
+    }
+
+    #[test]
+    fn malformed_recognition_parts_report_the_failing_chunk() {
+        let request = request(S, 2 * S, 0, &[(S, 3 * S)]);
+        for parts in [
+            vec![],
+            vec![part(0., 3., None)],
+            vec![part(1., 2., None)],
+            vec![part(1., 1., None), part(1., 3., None)],
+            vec![part(1., 1.5, None), part(2., 3., None)],
+            vec![part(1., f64::NAN, None)],
+            vec![RecognitionPart {
+                lead_in: -1.,
+                ..part(1., 3., None)
+            }],
+            vec![RecognitionPart {
+                lead_in: f64::INFINITY,
+                ..part(1., 3., None)
+            }],
+        ] {
+            let error = request.recovered(parts, None).unwrap_err();
+            assert!(matches!(
+                error,
+                Error::Recognition {
+                    index: 3,
+                    start: 1.,
+                    end: 3.,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn gap_recovery_rejects_skip_before_decoding() {
+        let engine = ChunkedTranscriber::new(
+            crate::segment::FixedWindows::new(Duration::from_secs(3)).unwrap(),
+            NoopRecognizer,
+            ChunkOptions {
+                on_error: OnChunkError::Skip,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = engine
+            .transcribe_with_gaps(Path::new("unused"), &crate::NoProgress)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Config(_)));
     }
 
     #[test]

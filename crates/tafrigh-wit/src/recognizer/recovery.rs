@@ -1,5 +1,6 @@
-//! Bounded recovery of explicit unfinished responses. A network, authorization,
-//! codec or parse error still fails the request.
+//! Bounded recovery of explicit unfinished responses. Other errors remain fatal.
+
+use std::borrow::Cow;
 
 use tafrigh::audio::{AudioChunk, SAMPLE_RATE};
 use tafrigh::{ChunkRecognition, Recognition, RecognitionPart, Utterance};
@@ -12,82 +13,65 @@ impl WitRecognizer {
         &self,
         original: &AudioChunk,
     ) -> Result<ChunkRecognition, WitError> {
-        if !original.start.is_finite()
-            || !original.end.is_finite()
-            || !original.lead_in.is_finite()
-            || original.lead_in < 0.0
-            || original.start < 0.0
-            || source_samples(original) == 0
-            || samples(original.lead_in).saturating_add(source_samples(original))
-                > original.samples.len()
-            || original.audio_duration() > self.config.audio_limit()
-        {
-            return Err(WitError::Config("invalid recovery chunk bounds".into()));
+        if original.audio_duration() > self.config.audio_limit() {
+            return Err(WitError::Config(
+                "recovery chunk exceeds Wit audio limit".into(),
+            ));
         }
+        let mut pending = vec![Piece::new(original)?];
         let mut attempts = Attempts::default();
         let mut unfinished = 0;
         let mut parts = Vec::new();
-        let mut current = original.clone();
-        let mut right = None;
         let mut split = false;
 
-        loop {
-            // Reserve an attempt for the other half. Do not give either half its
-            // own fresh retry budget, even when the first request was throttled.
-            let limit = self.config.max_attempts - u32::from(right.is_some());
+        while let Some(piece) = pending.pop() {
+            // Reserve an attempt for the right side of a split.
+            let limit = self.config.max_attempts - u32::from(!pending.is_empty());
             let mode = if unfinished == 0 {
                 StreamMode::Recover
             } else {
                 StreamMode::RetryWav
             };
-            match self.send(&current, &mut attempts, limit, mode).await {
+            match self.send(&piece.audio(), &mut attempts, limit, mode).await {
                 Ok(answer) if unfinished == 0 => return Ok(ChunkRecognition::Complete(answer)),
-                Ok(answer) if !answer.utterances.is_empty() => {
-                    parts.push(RecognitionPart::complete(&current, answer));
-                }
-                Ok(_) => {
+                Ok(answer) => {
                     // An empty answer after a partial cannot confirm what was said.
-                    parts.push(missing(&current));
+                    parts.push(piece.part((!answer.utterances.is_empty()).then_some(answer)));
                 }
                 Err(WitError::Unfinished(details)) => {
                     unfinished += 1;
                     let remaining = limit - attempts.counted;
-                    if let Some(cut) = prefix_end(&current, &details.confirmed) {
-                        let (prefix, tail) = divide(&current, cut);
+                    let next = if let Some(cut) = piece.prefix_end(&details.confirmed) {
                         let utterances = details
                             .confirmed
                             .into_iter()
                             .map(|u| self.normalize(u))
                             .collect();
-                        parts.push(RecognitionPart::complete(
-                            &prefix,
-                            Recognition { utterances },
-                        ));
-                        current = tail;
-                    } else if !split
-                        && remaining >= 2
-                        && unfinished >= 2
-                        && current.end - current.start >= 2.0
+                        let (prefix, tail) = piece.divide(cut);
+                        parts.push(prefix.part(Some(Recognition { utterances })));
+                        if tail.len() == 0 {
+                            continue;
+                        }
+                        tail
+                    } else if !split && remaining >= 2 && unfinished >= 2 && piece.len() >= 2 * RATE
                     {
-                        // One bisection after the full WAV retry. Keep at least a
-                        // second of context on each side of the cut.
-                        let (left, rest) = divide(&current, source_samples(&current) / 2);
-                        current = left;
-                        right = Some(rest);
+                        let (left, right) = piece.divide(piece.quiet_cut());
+                        pending.push(right);
                         split = true;
-                    }
+                        left
+                    } else {
+                        piece
+                    };
                     if remaining == 0 {
-                        parts.push(missing(&current));
+                        parts.push(next.part(None));
                     } else {
                         self.wait_to_retry(original.index, attempts.counted, "unfinished stream")
                             .await;
-                        continue;
+                        pending.push(next);
                     }
                 }
                 Err(err) => return Err(err),
             }
-            let Some(next) = right.take() else { break };
-            current = next;
         }
         tracing::info!(
             chunk = original.index,
@@ -100,64 +84,139 @@ impl WitRecognizer {
     }
 }
 
-fn missing(chunk: &AudioChunk) -> RecognitionPart {
-    RecognitionPart {
-        start: chunk.start,
-        end: chunk.end,
-        lead_in: chunk.lead_in,
-        recognition: None,
-    }
-}
+const RATE: usize = SAMPLE_RATE as usize;
 
 fn samples(seconds: f64) -> usize {
     (seconds * f64::from(SAMPLE_RATE)).round() as usize
 }
 
-fn source_samples(chunk: &AudioChunk) -> usize {
-    samples(chunk.end - chunk.start)
+// All cuts are integer offsets into the same original PCM. Reconstructing a
+// child's length from its rounded timestamps can put a slice one sample past EOF.
+#[derive(Clone, Copy)]
+struct Piece<'a> {
+    original: &'a AudioChunk,
+    lead: usize,
+    source: usize,
+    from: usize,
+    to: usize,
 }
 
-/// Only trust a boundary backed by ordered, timed final words. Without it
-/// retry the entire request rather than guessing where speech continues.
-fn prefix_end(chunk: &AudioChunk, confirmed: &[Utterance]) -> Option<usize> {
-    let mut end = 0.0;
-    for utterance in confirmed {
-        if utterance.words.is_empty() {
-            return None;
+impl<'a> Piece<'a> {
+    fn new(original: &'a AudioChunk) -> Result<Self, WitError> {
+        let lead = samples(original.lead_in);
+        let source = samples(original.end - original.start);
+        if !original.start.is_finite()
+            || !original.end.is_finite()
+            || !original.lead_in.is_finite()
+            || original.lead_in < 0.0
+            || original.start < 0.0
+            || source == 0
+            || lead.saturating_add(source) > original.samples.len()
+        {
+            return Err(WitError::Config("invalid recovery chunk bounds".into()));
         }
-        for word in &utterance.words {
-            if !word.start.is_finite()
-                || !word.end.is_finite()
-                || word.start < end
-                || word.end <= word.start
-            {
-                return None;
-            }
-            end = word.end;
+        Ok(Self {
+            original,
+            lead,
+            source,
+            from: 0,
+            to: source,
+        })
+    }
+
+    fn len(self) -> usize {
+        self.to - self.from
+    }
+
+    fn time(self, offset: usize) -> f64 {
+        if offset == self.source {
+            self.original.end
+        } else {
+            self.original.start + offset as f64 / f64::from(SAMPLE_RATE)
         }
     }
-    let cut = samples(end - chunk.lead_in);
-    (cut > 0 && cut < source_samples(chunk)).then_some(cut)
-}
 
-fn divide(chunk: &AudioChunk, cut: usize) -> (AudioChunk, AudioChunk) {
-    let lead = samples(chunk.lead_in);
-    let source = source_samples(chunk);
-    let middle = chunk.start + cut as f64 / f64::from(SAMPLE_RATE);
-    let part = |start, end, from, to| {
-        let mut samples = chunk.samples[..lead].to_vec();
-        samples.extend_from_slice(&chunk.samples[lead + from..lead + to]);
-        samples.extend_from_slice(&chunk.samples[lead + source..]);
-        AudioChunk {
-            index: chunk.index,
-            start,
-            end,
-            lead_in: chunk.lead_in,
-            samples,
+    fn part(self, recognition: Option<Recognition>) -> RecognitionPart {
+        RecognitionPart {
+            start: self.time(self.from),
+            end: self.time(self.to),
+            lead_in: self.original.lead_in,
+            recognition,
         }
-    };
-    (
-        part(chunk.start, middle, 0, cut),
-        part(middle, chunk.end, cut, source),
-    )
+    }
+
+    fn audio(self) -> Cow<'a, AudioChunk> {
+        if self.len() == self.source {
+            return Cow::Borrowed(self.original);
+        }
+        let original = &self.original.samples;
+        let mut samples = Vec::with_capacity(original.len() - self.source + self.len());
+        samples.extend_from_slice(&original[..self.lead]);
+        samples.extend_from_slice(&original[self.lead + self.from..self.lead + self.to]);
+        samples.extend_from_slice(&original[self.lead + self.source..]);
+        Cow::Owned(AudioChunk {
+            index: self.original.index,
+            start: self.time(self.from),
+            end: self.time(self.to),
+            lead_in: self.original.lead_in,
+            samples,
+        })
+    }
+
+    fn divide(self, cut: usize) -> (Self, Self) {
+        let middle = self.from + cut;
+        (
+            Self { to: middle, ..self },
+            Self {
+                from: middle,
+                ..self
+            },
+        )
+    }
+
+    fn prefix_end(self, confirmed: &[Utterance]) -> Option<usize> {
+        let mut end = 0.0;
+        for utterance in confirmed {
+            if utterance.words.is_empty() {
+                return None;
+            }
+            for word in &utterance.words {
+                if !word.start.is_finite()
+                    || !word.end.is_finite()
+                    || word.start < end
+                    || word.end <= word.start
+                    || samples(word.start) >= self.lead + self.len()
+                    || samples(word.end) <= self.lead
+                {
+                    return None;
+                }
+                end = word.end;
+            }
+        }
+        let cut = samples(end).checked_sub(self.lead)?;
+        let padded_len = self.original.samples.len() - self.source + self.len();
+        // A final word can run into the trailing pad. No source audio remains
+        // to retry in that case, even if the stream ends with a partial.
+        (cut > 0 && samples(end) <= padded_len).then_some(cut.min(self.len()))
+    }
+
+    // Prefer the quietest 20 ms window near the middle, leaving at least a
+    // second of context on each side. Equal energy favors the midpoint.
+    fn quiet_cut(self) -> usize {
+        let margin = RATE.max(self.len() / 4);
+        let middle = self.len() / 2;
+        let radius = RATE / 100;
+        let samples = &self.original.samples[self.lead + self.from..self.lead + self.to];
+        (margin..=self.len() - margin)
+            .step_by(radius)
+            .chain(std::iter::once(middle))
+            .min_by_key(|&cut| {
+                let energy = samples[cut - radius..cut + radius]
+                    .iter()
+                    .map(|&sample| i64::from(sample).pow(2))
+                    .sum::<i64>();
+                (energy, cut.abs_diff(middle))
+            })
+            .unwrap_or(middle)
+    }
 }

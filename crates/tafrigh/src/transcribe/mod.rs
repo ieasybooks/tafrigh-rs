@@ -119,7 +119,7 @@ pub struct RecognitionPart {
 }
 
 impl RecognitionPart {
-    /// One complete answer covering the original request.
+    /// A complete answer covering the supplied chunk.
     pub fn complete(chunk: &AudioChunk, recognition: Recognition) -> Self {
         Self {
             start: chunk.start,
@@ -130,7 +130,7 @@ impl RecognitionPart {
     }
 }
 
-/// A transcription with all unresolved intervals explicitly accounted for.
+/// A transcription with explicit gaps for unresolved recognition requests.
 #[derive(Debug, Default)]
 pub struct Transcription {
     /// Confirmed text in source order.

@@ -13,7 +13,7 @@ use crate::WitError;
 
 const FINAL_TRANSCRIPTION: &str = "FINAL_TRANSCRIPTION";
 
-pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
+pub(crate) fn parse(body: &[u8], recovering: bool) -> Result<Vec<Utterance>, WitError> {
     let mut objects = Vec::new();
     for value in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
         let value = value.map_err(|err| WitError::InvalidResponse(err.to_string()))?;
@@ -29,21 +29,31 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
                     .map_or_else(|| error.to_string(), str::to_owned),
             });
         }
-        if value.get("text").is_some()
-            || value["type"] == FINAL_TRANSCRIPTION
-            || value["type"] == "PARTIAL_TRANSCRIPTION"
-            || value["is_final"] == false
+        // Strict callers historically ignored events with no text. During recovery
+        // a malformed transcript must never be taken as confirmed silence.
+        let transcription = matches!(
+            value["type"].as_str(),
+            Some(FINAL_TRANSCRIPTION | "PARTIAL_TRANSCRIPTION" | "PARTIAL_UNDERSTANDING")
+        ) || (value.get("type").is_none() && value["is_final"].is_boolean());
+        if recovering
+            && (transcription || value.get("text").is_some())
+            && !value["text"].is_string()
         {
-            if !value["text"].is_string() {
-                return Err(WitError::InvalidResponse(
-                    "transcription has no text string".into(),
-                ));
-            }
+            return Err(WitError::InvalidResponse(
+                "transcription has no text string".into(),
+            ));
+        }
+        if value.get("text").is_some() {
             objects.push(value);
         }
     }
 
-    let partial = |v: &Value| v["type"] == "PARTIAL_TRANSCRIPTION" || v["is_final"] == false;
+    let partial = |v: &Value| {
+        matches!(
+            v["type"].as_str(),
+            Some("PARTIAL_TRANSCRIPTION" | "PARTIAL_UNDERSTANDING")
+        ) || v["is_final"] == false
+    };
     let unfinished = objects.last().filter(|v| partial(v));
     let final_objects = || objects.iter().filter(|v| !partial(v));
 
@@ -120,6 +130,38 @@ fn word(token: &Value) -> Option<Word> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
+        super::parse(body, true)
+    }
+
+    #[test]
+    fn speech_metadata_is_ignored_but_a_trailing_partial_understanding_is_unfinished() {
+        let metadata =
+            br#"{"type":"METADATA","is_final":false}{"text":"yes","type":"FINAL_TRANSCRIPTION"}"#;
+        let missing =
+            br#"{"type":"PARTIAL_TRANSCRIPTION"}{"text":"yes","type":"FINAL_TRANSCRIPTION"}"#;
+        assert_eq!(super::parse(missing, false).unwrap()[0].text, "yes");
+        for recover in [false, true] {
+            assert_eq!(super::parse(metadata, recover).unwrap()[0].text, "yes");
+            let err = super::parse(
+                br#"{"type":"PARTIAL_UNDERSTANDING","text":"draft"}"#,
+                recover,
+            )
+            .unwrap_err();
+            assert!(matches!(err, WitError::Unfinished(_)));
+        }
+        for body in [
+            r#"{"is_final":true}"#,
+            r#"{"is_final":false}"#,
+            r#"{"type":"PARTIAL_UNDERSTANDING"}"#,
+        ] {
+            assert!(matches!(
+                parse(body.as_bytes()),
+                Err(WitError::InvalidResponse(_))
+            ));
+        }
+    }
 
     #[test]
     fn dictation_stream_with_utterances() {

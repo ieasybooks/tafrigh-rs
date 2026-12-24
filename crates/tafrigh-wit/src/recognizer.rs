@@ -77,6 +77,7 @@ impl WitRecognizer {
         format: AudioFormat,
         body: Vec<u8>,
         timeout: Duration,
+        mode: StreamMode,
     ) -> Result<Vec<Utterance>, WitError> {
         let url = format!(
             "{}/{}?v={}",
@@ -111,7 +112,7 @@ impl WitRecognizer {
                 retry_after,
             ));
         }
-        response::parse(&bytes)
+        response::parse(&bytes, mode != StreamMode::Strict)
     }
 
     /// The chunk's audio in the configured format.
@@ -182,7 +183,7 @@ impl WitRecognizer {
             let load = self.scheduler.load();
             let sent = Instant::now();
             let result = self
-                .request(slot.token(), format, body.clone(), timeout)
+                .request(slot.token(), format, body.clone(), timeout, mode)
                 .await;
             tracing::debug!(
                 "chunk #{} request {requests}: {:.2}s of audio in {} bytes on token {} ({load}): \
@@ -236,7 +237,9 @@ impl WitRecognizer {
             }
             attempts.counted += 1;
             let attempt = attempts.counted;
-            if let WitError::Unfinished(details) = &err {
+            if let WitError::Unfinished(details) = &err
+                && mode != StreamMode::Strict
+            {
                 tracing::info!(
                     chunk = chunk.index,
                     attempt,
@@ -245,9 +248,7 @@ impl WitRecognizer {
                     empty_tail = details.empty_tail,
                     "unfinished Wit stream"
                 );
-                if mode != StreamMode::Strict {
-                    return Err(err);
-                }
+                return Err(err);
             }
             if !err.is_retryable() || attempt >= limit {
                 return Err(err);
@@ -308,6 +309,10 @@ fn failure(err: &WitError) -> String {
     match err {
         WitError::Status { status, .. } => format!("HTTP {status}"),
         WitError::Request(err) if err.is_timeout() => "timed out".into(),
+        WitError::Request(err) if err.is_connect() => "connection failed".into(),
+        WitError::Request(err) if err.is_body() => "response body error".into(),
+        WitError::Request(_) => "transport error".into(),
+        WitError::InvalidResponse(_) => "malformed response".into(),
         WitError::Unfinished(_) => "unfinished stream".into(),
         _ => "failed".into(),
     }
