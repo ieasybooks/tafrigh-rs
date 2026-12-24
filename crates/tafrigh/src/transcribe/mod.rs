@@ -56,6 +56,13 @@ pub trait ChunkRecognizer: Send + Sync {
     /// `chunk.samples` (padding included). Implementations handle their own retries.
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError>;
 
+    /// Recognize a request for [`ChunkedTranscriber::transcribe_with_gaps`].
+    /// The parts must partition the unpadded source interval, in order. A missing
+    /// part denotes a local recognition failure. Systemic errors must still be errors.
+    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<ChunkRecognition, BoxError> {
+        self.recognize(chunk).await.map(ChunkRecognition::Complete)
+    }
+
     /// Group this many consecutive chunks per recording. None lets the recognizer
     /// schedule independent requests. A final group can be smaller.
     fn fixed_batch_size(&self) -> Option<usize> {
@@ -85,6 +92,68 @@ pub trait ChunkRecognizer: Send + Sync {
     fn max_in_flight(&self) -> usize {
         1
     }
+}
+
+/// Whether an answer is eligible for the usual missed-speech resends.
+#[derive(Debug, Clone)]
+pub enum ChunkRecognition {
+    /// A regular answer, including genuine silence.
+    Complete(Recognition),
+    /// The recognizer already retried unfinished speech. Further missed speech
+    /// is reported as gaps without starting a new retry budget.
+    Recovered(Vec<RecognitionPart>),
+}
+
+/// One part of a recognition request, in absolute source seconds.
+/// Word timings are relative to the part's own padded input.
+#[derive(Debug, Clone)]
+pub struct RecognitionPart {
+    /// Start of this part, excluding padding.
+    pub start: f64,
+    /// End of this part, excluding padding.
+    pub end: f64,
+    /// Padding before this part's first source sample, in seconds.
+    pub lead_in: f64,
+    /// A confirmed answer (possibly silence), or `None` for an unresolved interval.
+    pub recognition: Option<Recognition>,
+}
+
+impl RecognitionPart {
+    /// A complete answer covering the supplied chunk.
+    pub fn complete(chunk: &AudioChunk, recognition: Recognition) -> Self {
+        Self {
+            start: chunk.start,
+            end: chunk.end,
+            lead_in: chunk.lead_in,
+            recognition: Some(recognition),
+        }
+    }
+}
+
+/// A transcription with explicit gaps for unresolved recognition requests.
+#[derive(Debug, Default)]
+pub struct Transcription {
+    /// Confirmed text in source order.
+    pub segments: Vec<Segment>,
+    /// Unresolved speech in source order, including failed gap resends.
+    pub gaps: Vec<RecognitionGap>,
+    /// Detected speech, excluding padding and pauses between speech spans.
+    pub speech_duration: Duration,
+    /// Detected speech inside unresolved intervals, counted once.
+    pub unresolved_duration: Duration,
+}
+
+/// Source interval for which recognition did not finish.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecognitionGap {
+    /// Index of the parent speech chunk.
+    pub index: usize,
+    /// Start in seconds in the original recording.
+    pub start: f64,
+    /// End in seconds in the original recording.
+    pub end: f64,
+    /// Whether the original chunk succeeded and only its gap resend failed.
+    pub resend: bool,
 }
 
 /// What a recognizer heard in one chunk: zero or more utterances, in order.
@@ -144,6 +213,10 @@ impl<T: CaptionProvider + ?Sized> CaptionProvider for std::sync::Arc<T> {
 impl<T: ChunkRecognizer + ?Sized> ChunkRecognizer for std::sync::Arc<T> {
     async fn recognize(&self, chunk: &AudioChunk) -> Result<Recognition, BoxError> {
         (**self).recognize(chunk).await
+    }
+
+    async fn recognize_parts(&self, chunk: &AudioChunk) -> Result<ChunkRecognition, BoxError> {
+        (**self).recognize_parts(chunk).await
     }
 
     fn fixed_batch_size(&self) -> Option<usize> {

@@ -26,5 +26,5 @@ mod scheduler;
 
 pub use audio::AudioFormat;
 pub use config::{Endpoint, WitConfig};
-pub use error::WitError;
+pub use error::{Unfinished, WitError};
 pub use recognizer::WitRecognizer;

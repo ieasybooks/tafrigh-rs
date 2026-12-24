@@ -1,6 +1,23 @@
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use tafrigh::Utterance;
+
+/// The confirmed prefix of a stream that ended with a provisional result.
+/// Never include recognized speech in diagnostics.
+pub struct Unfinished {
+    pub(crate) confirmed: Vec<Utterance>,
+    pub(crate) empty_tail: bool,
+}
+
+impl std::fmt::Debug for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unfinished")
+            .field("finals", &self.confirmed.len())
+            .field("empty_tail", &self.empty_tail)
+            .finish()
+    }
+}
 
 /// Longest response body kept in [`WitError::Status`].
 const MAX_BODY_CHARS: usize = 500;
@@ -48,6 +65,10 @@ pub enum WitError {
     #[error("could not encode audio as Opus with {0}")]
     Encode(String),
 
+    /// The last transcription event was provisional. No partial text is retained.
+    #[error("unexpected Wit response: stream ended before a final transcription")]
+    Unfinished(Unfinished),
+
     /// The response could not be parsed.
     #[error("unexpected Wit response: {0}")]
     InvalidResponse(String),
@@ -71,7 +92,9 @@ impl WitError {
         self.is_overload()
             || self.is_rate_limited()
             || match self {
-                Self::InvalidResponse(_) | Self::Status { status: 425, .. } => true,
+                Self::Unfinished(_)
+                | Self::InvalidResponse(_)
+                | Self::Status { status: 425, .. } => true,
                 // Wit sometimes reports a dropped upload as a missing body. The `code` field
                 // of a JSON error body distinguishes this case from a permanent client error.
                 Self::Status {

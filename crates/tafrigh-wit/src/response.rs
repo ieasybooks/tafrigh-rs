@@ -13,7 +13,7 @@ use crate::WitError;
 
 const FINAL_TRANSCRIPTION: &str = "FINAL_TRANSCRIPTION";
 
-pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
+pub(crate) fn parse(body: &[u8], recovering: bool) -> Result<Vec<Utterance>, WitError> {
     let mut objects = Vec::new();
     for value in serde_json::Deserializer::from_slice(body).into_iter::<Value>() {
         let value = value.map_err(|err| WitError::InvalidResponse(err.to_string()))?;
@@ -29,30 +29,42 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
                     .map_or_else(|| error.to_string(), str::to_owned),
             });
         }
+        // Strict callers historically ignored events with no text. During recovery
+        // a malformed transcript must never be taken as confirmed silence.
+        let transcription = matches!(
+            value["type"].as_str(),
+            Some(FINAL_TRANSCRIPTION | "PARTIAL_TRANSCRIPTION" | "PARTIAL_UNDERSTANDING")
+        ) || (value.get("type").is_none() && value["is_final"].is_boolean());
+        if recovering
+            && (transcription || value.get("text").is_some())
+            && !value["text"].is_string()
+        {
+            return Err(WitError::InvalidResponse(
+                "transcription has no text string".into(),
+            ));
+        }
         if value.get("text").is_some() {
             objects.push(value);
         }
     }
 
-    if objects
-        .last()
-        .is_some_and(|v| v["type"] == "PARTIAL_TRANSCRIPTION" || v["is_final"] == false)
-    {
-        return Err(WitError::InvalidResponse(
-            "stream ended before a final transcription".into(),
-        ));
-    }
+    let partial = |v: &Value| {
+        matches!(
+            v["type"].as_str(),
+            Some("PARTIAL_TRANSCRIPTION" | "PARTIAL_UNDERSTANDING")
+        ) || v["is_final"] == false
+    };
+    let unfinished = objects.last().filter(|v| partial(v));
+    let final_objects = || objects.iter().filter(|v| !partial(v));
 
     // Prefer typed final transcriptions (one per utterance). On /speech this skips the
     // FINAL_UNDERSTANDING object, which repeats the text. Fall back to `is_final` objects, then
     // to the last object (legacy single-object responses).
-    let typed: Vec<&Value> = objects
-        .iter()
+    let typed: Vec<&Value> = final_objects()
         .filter(|o| o.get("type").and_then(Value::as_str) == Some(FINAL_TRANSCRIPTION))
         .collect();
     let chosen = if typed.is_empty() {
-        let finals: Vec<&Value> = objects
-            .iter()
+        let finals: Vec<&Value> = final_objects()
             .filter(|o| o.get("is_final").and_then(Value::as_bool) == Some(true))
             .collect();
         if finals.is_empty() {
@@ -68,7 +80,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
         typed
     };
 
-    Ok(chosen
+    let confirmed = chosen
         .into_iter()
         .map(|object| Utterance {
             text: object["text"]
@@ -79,11 +91,33 @@ pub(crate) fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
             words: object
                 .pointer("/speech/tokens")
                 .and_then(Value::as_array)
-                .map(|tokens| tokens.iter().filter_map(word).collect())
+                .and_then(|tokens| {
+                    // A missing final token must not move the recovery cut into
+                    // speech that the same utterance has already confirmed.
+                    if unfinished.is_some() {
+                        tokens.iter().map(word).collect()
+                    } else {
+                        Some(tokens.iter().filter_map(word).collect())
+                    }
+                })
                 .unwrap_or_default(),
         })
         .filter(|utterance| !utterance.text.is_empty())
-        .collect())
+        .collect();
+    if unfinished.is_some() {
+        // A blank last event must not hide a previous nonempty provisional
+        // transcription of the same unconfirmed audio.
+        let empty_tail = objects.iter().rev().take_while(|v| partial(v)).all(|v| {
+            v["text"]
+                .as_str()
+                .is_some_and(|text| text.trim().is_empty())
+        });
+        return Err(WitError::Unfinished(crate::Unfinished {
+            confirmed,
+            empty_tail,
+        }));
+    }
+    Ok(confirmed)
 }
 
 fn word(token: &Value) -> Option<Word> {
@@ -101,6 +135,38 @@ fn word(token: &Value) -> Option<Word> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(body: &[u8]) -> Result<Vec<Utterance>, WitError> {
+        super::parse(body, true)
+    }
+
+    #[test]
+    fn speech_metadata_is_ignored_but_a_trailing_partial_understanding_is_unfinished() {
+        let metadata =
+            br#"{"type":"METADATA","is_final":false}{"text":"yes","type":"FINAL_TRANSCRIPTION"}"#;
+        let missing =
+            br#"{"type":"PARTIAL_TRANSCRIPTION"}{"text":"yes","type":"FINAL_TRANSCRIPTION"}"#;
+        assert_eq!(super::parse(missing, false).unwrap()[0].text, "yes");
+        for recover in [false, true] {
+            assert_eq!(super::parse(metadata, recover).unwrap()[0].text, "yes");
+            let err = super::parse(
+                br#"{"type":"PARTIAL_UNDERSTANDING","text":"draft"}"#,
+                recover,
+            )
+            .unwrap_err();
+            assert!(matches!(err, WitError::Unfinished(_)));
+        }
+        for body in [
+            r#"{"is_final":true}"#,
+            r#"{"is_final":false}"#,
+            r#"{"type":"PARTIAL_UNDERSTANDING"}"#,
+        ] {
+            assert!(matches!(
+                parse(body.as_bytes()),
+                Err(WitError::InvalidResponse(_))
+            ));
+        }
+    }
 
     #[test]
     fn dictation_stream_with_utterances() {
@@ -154,13 +220,45 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_streams_are_retryable() {
-        for body in [
-            r#"{"type":"PARTIAL_TRANSCRIPTION","text":"unfinished"}"#,
-            r#"{"text":"a","is_final":true}{"text":"b","is_final":false}"#,
-            r#"{"type":"FINAL_TRANSCRIPTION","text":"a"}{"type":"PARTIAL_TRANSCRIPTION","text":"b"}"#,
+    fn unfinished_streams_retain_only_confirmed_speech_and_redact_diagnostics() {
+        for (body, finals, empty) in [
+            (r#"{"type":"PARTIAL_TRANSCRIPTION","text":""}"#, 0, true),
+            (r#"{"text":"private","is_final":false}"#, 0, false),
+            (
+                r#"{"text":"private","is_final":false}{"text":"","is_final":false}"#,
+                0,
+                false,
+            ),
+            (
+                r#"{"text":"secret","is_final":true}{"text":"private","is_final":false}"#,
+                1,
+                false,
+            ),
+            (
+                r#"{"type":"FINAL_TRANSCRIPTION","text":"secret"}{"type":"PARTIAL_TRANSCRIPTION","text":"private"}"#,
+                1,
+                false,
+            ),
+            (
+                r#"{"text":"secret","is_final":true}{"text":" ","is_final":false}"#,
+                1,
+                true,
+            ),
+            (
+                r#"{"type":"PARTIAL_TRANSCRIPTION","is_final":true,"text":"private"}"#,
+                0,
+                false,
+            ),
         ] {
-            assert!(parse(body.as_bytes()).unwrap_err().is_retryable());
+            let err = parse(body.as_bytes()).unwrap_err();
+            let diagnostic = format!("{err:?} {err}");
+            assert!(!diagnostic.contains("secret") && !diagnostic.contains("private"));
+            assert!(err.is_retryable() && !err.is_overload());
+            let WitError::Unfinished(details) = err else {
+                panic!("expected unfinished stream")
+            };
+            assert_eq!(details.confirmed.len(), finals);
+            assert_eq!(details.empty_tail, empty);
         }
     }
 

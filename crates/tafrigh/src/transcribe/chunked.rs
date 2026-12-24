@@ -7,7 +7,10 @@ use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::sync::mpsc;
 
-use super::{ChunkRecognizer, Recognition, Transcriber};
+use super::{
+    ChunkRecognition, ChunkRecognizer, Recognition, RecognitionGap, RecognitionPart, Transcriber,
+    Transcription,
+};
 use crate::audio::{
     AudioChunk, Decoder, DecoderGuard, Padding, SAMPLE_RATE, duration_to_samples, sample_to_f32,
     samples_to_duration, samples_to_seconds, seconds_to_samples,
@@ -211,6 +214,39 @@ impl ChunkedTranscriber {
     }
 }
 
+#[derive(Default)]
+struct Recovery {
+    speech: Vec<SpeechSpan>,
+    gaps: Vec<RecognitionGap>,
+}
+
+impl Recovery {
+    fn finish(mut self, segments: Vec<Segment>) -> Transcription {
+        self.gaps.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let speech_duration = samples_to_duration(self.speech.iter().map(SpeechSpan::len).sum());
+        let mut unresolved = 0;
+        let mut covered = 0;
+        for gap in &self.gaps {
+            let start = seconds_to_samples(gap.start).max(covered);
+            let end = seconds_to_samples(gap.end);
+            let first = self.speech.partition_point(|span| span.end <= start);
+            for span in self.speech[first..]
+                .iter()
+                .take_while(|span| span.start < end)
+            {
+                unresolved += span.end.min(end).saturating_sub(span.start.max(start));
+            }
+            covered = covered.max(end);
+        }
+        Transcription {
+            segments,
+            gaps: self.gaps,
+            speech_duration,
+            unresolved_duration: samples_to_duration(unresolved),
+        }
+    }
+}
+
 struct FileResults<'a> {
     engine: &'a ChunkedTranscriber,
     media: &'a Path,
@@ -218,6 +254,7 @@ struct FileResults<'a> {
     tally: Tally,
     retries: std::collections::VecDeque<Request>,
     segments: Vec<(usize, Segment)>,
+    recovery: Option<&'a mut Recovery>,
 }
 impl FileResults<'_> {
     async fn process(&mut self, mut rx: mpsc::Receiver<Produced>, limit: usize) -> Result<()> {
@@ -234,7 +271,7 @@ impl FileResults<'_> {
                 let Some(again) = self.retries.pop_front() else {
                     break;
                 };
-                inflight.push(recognize(recognizer, again));
+                inflight.push(recognize(recognizer, again, self.recovery.is_some()));
             }
             // Keep comparison groups file-local and separate from individual retries.
             let ready = inflight.len() < limit && (fixed == 1 || inflight.is_empty());
@@ -252,9 +289,12 @@ impl FileResults<'_> {
                             start: meta.start,
                             end: meta.end,
                         });
+                        if let Some(recovery) = &mut self.recovery {
+                            recovery.speech.extend_from_slice(&request.speech);
+                        }
                         self.tally.queued(&request);
                         if fixed == 1 {
-                            inflight.push(recognize(recognizer, *request));
+                            inflight.push(recognize(recognizer, *request, self.recovery.is_some()));
                         } else {
                             group.push(*request);
                             if group.len() == fixed {
@@ -285,7 +325,7 @@ impl FileResults<'_> {
         let results = self.engine.recognizer.recognize_batch(&chunks).await;
         if results.len() == group.len() {
             for (request, result) in group.drain(..).zip(results) {
-                self.record(&request, result)?;
+                self.record(&request, result.map(ChunkRecognition::Complete))?;
             }
         } else {
             for request in group.drain(..) {
@@ -301,55 +341,62 @@ impl FileResults<'_> {
     fn record(
         &mut self,
         request: &Request,
-        result: Result<Recognition, crate::BoxError>,
+        result: Result<ChunkRecognition, crate::BoxError>,
     ) -> Result<()> {
-        let Self {
-            engine,
-            media,
-            progress,
-            tally,
-            retries,
-            segments,
-        } = self;
         let meta = ChunkMeta::of(&request.chunk);
-        let resent = matches!(request.kind, RequestKind::Resend);
-        match result {
-            Ok(recognition) => {
-                let recognized = meta.recognized(recognition);
-                tally.recognized(resent, recognized.segments.is_empty());
-                if resent {
-                    tracing::debug!(
-                        "chunk #{} resend {:.2}s–{:.2}s: {} segment(s)",
-                        meta.index,
-                        meta.start,
-                        meta.end,
-                        recognized.segments.len()
-                    );
-                } else {
-                    progress.report(TranscribeEvent::ChunkRecognized {
-                        index: meta.index,
-                        start: meta.start,
-                        end: meta.end,
-                        empty: recognized.segments.is_empty(),
-                    });
-                    if let Some(min_gap) = engine.options.resend_gaps.map(duration_to_samples)
-                        && recognized.timed
-                    {
-                        for again in engine.resends(request, &recognized.segments, min_gap) {
-                            tally.queued(&again);
-                            retries.push_back(again);
-                        }
+        let resend = matches!(request.kind, RequestKind::Resend);
+        let (segments, gaps) = match result {
+            Ok(ChunkRecognition::Complete(answer)) => {
+                let recognized = meta.recognized(answer);
+                if !resend
+                    && recognized.timed
+                    && let Some(min_gap) = self.engine.options.resend_gaps.map(duration_to_samples)
+                {
+                    for again in self.engine.resends(request, &recognized.segments, min_gap) {
+                        self.tally.queued(&again);
+                        self.retries.push_back(again);
                     }
                 }
-                if resent && !recognized.segments.is_empty() {
-                    split_at_gap(segments, &meta);
-                }
-                segments.extend(recognized.segments.into_iter().map(|s| (meta.index, s)));
+                (recognized.segments, Vec::new())
+            }
+            Ok(ChunkRecognition::Recovered(parts)) => {
+                request.recovered(parts, self.engine.options.resend_gaps)?
             }
             Err(source) => {
-                engine.failed(meta, resent, source, media, *progress)?;
+                return self
+                    .engine
+                    .failed(meta, resend, source, self.media, self.progress);
+            }
+        };
+        let missing = !gaps.is_empty();
+        if let Some(recovery) = &mut self.recovery {
+            for gap in gaps {
+                recovery.gaps.push(gap);
+                self.progress.report(TranscribeEvent::Unresolved(gap));
             }
         }
+        self.tally.recognized(resend, segments.is_empty());
+        if resend {
+            tracing::debug!(
+                "chunk #{} resend {:.2}s–{:.2}s: {} segment(s)",
+                meta.index,
+                meta.start,
+                meta.end,
+                segments.len()
+            );
+            if missing || !segments.is_empty() {
+                split_at_gap(&mut self.segments, &meta);
+            }
+        } else {
+            self.progress.report(TranscribeEvent::ChunkRecognized {
+                index: meta.index,
+                start: meta.start,
+                end: meta.end,
+                empty: segments.is_empty(),
+            });
+        }
+        self.segments
+            .extend(segments.into_iter().map(|s| (meta.index, s)));
         Ok(())
     }
 }
@@ -360,6 +407,37 @@ impl Transcriber for ChunkedTranscriber {
         &self,
         media: &Path,
         progress: &dyn Progress<TranscribeEvent>,
+    ) -> Result<Vec<Segment>> {
+        self.run(media, progress, None).await
+    }
+}
+
+impl ChunkedTranscriber {
+    /// Opt in to recognizer-specific recovery and receive unresolved intervals
+    /// alongside the confirmed segments. An unfinished resend can leave gaps.
+    /// A cleanly completed resend is authoritative, even if it returns silence.
+    /// Batch-only recognizers retain their normal batch behavior. Unhandled
+    /// errors are fatal, so this cannot be combined with indiscriminate skipping.
+    pub async fn transcribe_with_gaps(
+        &self,
+        media: &Path,
+        progress: &dyn Progress<TranscribeEvent>,
+    ) -> Result<Transcription> {
+        if self.options.on_error == OnChunkError::Skip {
+            return Err(Error::Config(
+                "gap recovery requires abort on unhandled errors".into(),
+            ));
+        }
+        let mut recovery = Recovery::default();
+        let segments = self.run(media, progress, Some(&mut recovery)).await?;
+        Ok(recovery.finish(segments))
+    }
+
+    async fn run(
+        &self,
+        media: &Path,
+        progress: &dyn Progress<TranscribeEvent>,
+        recovery: Option<&mut Recovery>,
     ) -> Result<Vec<Segment>> {
         let duration = self.decoder.probe_duration(media).await;
         progress.report(TranscribeEvent::Started { duration });
@@ -391,6 +469,7 @@ impl Transcriber for ChunkedTranscriber {
             tally: Tally::default(),
             retries: std::collections::VecDeque::new(),
             segments: Vec::new(),
+            recovery,
         };
         // Drop the receiver and outstanding requests before joining a blocked producer.
         let outcome = results.process(rx, max_in_flight).await;
@@ -481,7 +560,7 @@ struct Tally {
 impl Tally {
     fn queued(&mut self, request: &Request) {
         match request.kind {
-            RequestKind::Chunk { .. } => self.chunks += 1,
+            RequestKind::Chunk => self.chunks += 1,
             RequestKind::Resend => self.resends += 1,
         }
         self.audio += request.chunk.audio_duration().as_secs_f64();
@@ -521,23 +600,74 @@ struct Request {
     /// Padding samples before the audio in `chunk.samples`.
     lead: usize,
     kind: RequestKind,
+    speech: Vec<SpeechSpan>,
 }
 
 /// Why a request is sent.
 enum RequestKind {
-    /// A chunk cut from detected speech. `speech` holds its speech spans, in source samples,
-    /// for finding what the recognizer skipped.
-    Chunk { speech: Vec<SpeechSpan> },
-    /// A stretch of a chunk sent again because the recognizer skipped it. Not checked again.
+    /// A chunk cut from detected speech.
+    Chunk,
+    /// A stretch of a chunk sent again. Never scheduled recursively.
     Resend,
+}
+
+fn word_ranges(segments: &[Segment]) -> impl Iterator<Item = (usize, usize)> {
+    segments
+        .iter()
+        .flat_map(|segment| &segment.words)
+        .map(|word| (seconds_to_samples(word.start), seconds_to_samples(word.end)))
+}
+
+fn validate_parts(chunk: &AudioChunk, parts: &[RecognitionPart]) -> Result<()> {
+    let invalid = |reason: &'static str| Error::Recognition {
+        index: chunk.index,
+        start: chunk.start,
+        end: chunk.end,
+        source: reason.into(),
+    };
+    let mut next = chunk.start;
+    for part in parts {
+        if !part.start.is_finite()
+            || part.start.total_cmp(&next).is_ne()
+            || !part.end.is_finite()
+            || part.end <= part.start
+            || !part.lead_in.is_finite()
+            || part.lead_in < 0.0
+        {
+            return Err(invalid("invalid recognition part boundaries"));
+        }
+        next = part.end;
+    }
+    if parts.is_empty() || next.total_cmp(&chunk.end).is_ne() {
+        return Err(invalid("recognition parts do not cover the request"));
+    }
+    Ok(())
 }
 
 async fn recognize(
     recognizer: &dyn ChunkRecognizer,
     request: Request,
-) -> (Request, Result<Recognition, crate::BoxError>) {
-    let result = recognizer.recognize(&request.chunk).await;
+    recover: bool,
+) -> (Request, Result<ChunkRecognition, crate::BoxError>) {
+    let result = if recover {
+        recognizer.recognize_parts(&request.chunk).await
+    } else {
+        recognizer
+            .recognize(&request.chunk)
+            .await
+            .map(ChunkRecognition::Complete)
+    };
     (request, result)
+}
+
+fn speech_inside(speech: &[SpeechSpan], region: SpeechSpan) -> impl Iterator<Item = SpeechSpan> {
+    speech
+        .iter()
+        .map(move |span| SpeechSpan {
+            start: span.start.max(region.start),
+            end: span.end.min(region.end),
+        })
+        .filter(|span| !span.is_empty())
 }
 
 impl Request {
@@ -547,11 +677,19 @@ impl Request {
         audio: &[i16],
         padding: Option<Padding>,
         kind: RequestKind,
+        speech: &[SpeechSpan],
     ) -> Self {
         let (samples, lead) = match padding {
             Some(padding) => padding.apply_samples(audio, index as u64),
             None => (audio.to_vec(), 0),
         };
+        // A custom segmenter can report a span past EOF. Keep both timestamps
+        // and speech coverage within the available PCM, excluding either pad.
+        let source = SpeechSpan {
+            start: source.start,
+            end: source.start + audio.len(),
+        };
+        let speech = speech_inside(speech, source).collect();
         Self {
             chunk: AudioChunk {
                 index,
@@ -560,14 +698,10 @@ impl Request {
                 lead_in: samples_to_seconds(lead),
                 samples,
             },
-            // A custom segmenter can report a span past EOF. Resends may only
-            // slice the PCM that was actually present, excluding either pad.
-            source: SpeechSpan {
-                start: source.start,
-                end: source.start + audio.len(),
-            },
+            source,
             lead,
             kind,
+            speech,
         }
     }
 
@@ -578,14 +712,70 @@ impl Request {
     /// stretch would be the whole chunk (nothing was recognized), resending it unchanged would
     /// give the same answer, so its speech spans go out one by one instead.
     fn missed_speech(&self, segments: &[Segment], min_gap: usize) -> Vec<SpeechSpan> {
-        let RequestKind::Chunk { speech } = &self.kind else {
-            return Vec::new();
+        self.uncovered(word_ranges(segments).collect(), min_gap)
+    }
+
+    fn recovered(
+        &self,
+        parts: Vec<RecognitionPart>,
+        threshold: Option<Duration>,
+    ) -> Result<(Vec<Segment>, Vec<RecognitionGap>)> {
+        validate_parts(&self.chunk, &parts)?;
+        let meta = ChunkMeta::of(&self.chunk);
+        let gap = |start, end| RecognitionGap {
+            index: meta.index,
+            start,
+            end,
+            resend: matches!(self.kind, RequestKind::Resend),
         };
-        let mut words: Vec<(usize, usize)> = segments
-            .iter()
-            .flat_map(|segment| &segment.words)
-            .map(|word| (seconds_to_samples(word.start), seconds_to_samples(word.end)))
-            .collect();
+        let mut segments = Vec::new();
+        let mut gaps = Vec::new();
+        let mut accounted = Vec::new();
+        for part in parts {
+            let bounds = ChunkMeta {
+                start: part.start,
+                end: part.end,
+                lead_in: part.lead_in,
+                ..meta
+            };
+            let interval = SpeechSpan {
+                start: seconds_to_samples(part.start),
+                end: seconds_to_samples(part.end),
+            };
+            if let Some(answer) = part.recognition {
+                let recognized = bounds.recognized(answer);
+                if recognized.timed && !recognized.segments.is_empty() {
+                    accounted.extend(word_ranges(&recognized.segments));
+                } else {
+                    accounted.push((interval.start, interval.end));
+                }
+                segments.extend(recognized.segments.into_iter().map(|s| (meta.index, s)));
+            } else {
+                for span in speech_inside(&self.speech, interval) {
+                    gaps.push(gap(
+                        samples_to_seconds(span.start),
+                        samples_to_seconds(span.end),
+                    ));
+                }
+                accounted.push((interval.start, interval.end));
+            }
+        }
+        if let Some(min_gap) = threshold {
+            for region in self.uncovered(accounted, duration_to_samples(min_gap)) {
+                let start = samples_to_seconds(region.start);
+                let end = samples_to_seconds(region.end);
+                split_at_gap(&mut segments, &ChunkMeta { start, end, ..meta });
+                gaps.push(gap(start, end));
+            }
+        }
+        gaps.sort_by(|a, b| a.start.total_cmp(&b.start));
+        Ok((
+            segments.into_iter().map(|(_, segment)| segment).collect(),
+            gaps,
+        ))
+    }
+
+    fn uncovered(&self, mut words: Vec<(usize, usize)>, min_gap: usize) -> Vec<SpeechSpan> {
         words.sort_unstable();
         let first = self.source.start;
         let last = self.source.end;
@@ -611,14 +801,7 @@ impl Request {
 
         let mut missed = Vec::new();
         for gap in gaps {
-            let parts: Vec<SpeechSpan> = speech
-                .iter()
-                .map(|span| SpeechSpan {
-                    start: span.start.max(gap.start),
-                    end: span.end.min(gap.end),
-                })
-                .filter(|part| !part.is_empty())
-                .collect();
+            let parts: Vec<_> = speech_inside(&self.speech, gap).collect();
             let (Some(head), Some(tail)) = (parts.first(), parts.last()) else {
                 continue;
             };
@@ -652,6 +835,7 @@ impl Request {
             audio,
             padding,
             RequestKind::Resend,
+            &self.speech,
         )
     }
 }
@@ -883,7 +1067,7 @@ impl Chunker {
                     None => Some(SpeechGroup::single(piece)),
                 };
                 if let Some(group) = group {
-                    send(self.request(group))?;
+                    send(self.request(&group))?;
                 }
             }
         }
@@ -893,7 +1077,7 @@ impl Chunker {
     /// The request for the chunk the merger was still growing when the recording ended.
     fn finish(&mut self) -> Option<Request> {
         let group = self.merger.as_mut()?.finish()?;
-        Some(self.request(group))
+        Some(self.request(&group))
     }
 
     /// Flush a group that cannot grow before discarding the audio it needs.
@@ -902,7 +1086,7 @@ impl Chunker {
             .merger
             .as_mut()
             .and_then(|merger| merger.advance(sample));
-        let request = finished.map(|group| self.request(group));
+        let request = finished.map(|group| self.request(&group));
         let keep = self
             .merger
             .as_ref()
@@ -913,7 +1097,7 @@ impl Chunker {
     }
 
     /// The request for the merged interval and its individual speech spans.
-    fn request(&mut self, group: SpeechGroup) -> Request {
+    fn request(&mut self, group: &SpeechGroup) -> Request {
         let index = self.chunks;
         self.chunks += 1;
         Request::new(
@@ -921,9 +1105,8 @@ impl Chunker {
             group.span,
             self.pcm.slice(group.span),
             self.padding,
-            RequestKind::Chunk {
-                speech: group.parts,
-            },
+            RequestKind::Chunk,
+            &group.parts,
         )
     }
 }
@@ -963,6 +1146,23 @@ impl PcmWindow {
 mod tests {
     use super::*;
     use crate::{BoxError, Utterance};
+
+    #[test]
+    fn unresolved_coverage_excludes_pauses_and_counts_shared_time_once() {
+        let gap = |start, end| RecognitionGap {
+            index: 0,
+            start,
+            end,
+            resend: true,
+        };
+        let result = Recovery {
+            speech: vec![span(0, 16_000), span(80_000, 96_000)],
+            gaps: vec![gap(0.75, 5.5), gap(0.5, 0.9)],
+        }
+        .finish(Vec::new());
+        assert_eq!(result.speech_duration, Duration::from_secs(2));
+        assert_eq!(result.unresolved_duration, Duration::from_secs(1));
+    }
 
     struct NoopRecognizer;
 
@@ -1352,12 +1552,11 @@ mod tests {
             span(first, first + len),
             &audio,
             Some(Padding::silence(samples_to_duration(lead))),
-            RequestKind::Chunk {
-                speech: speech
-                    .iter()
-                    .map(|&(start, end)| SpeechSpan { start, end })
-                    .collect(),
-            },
+            RequestKind::Chunk,
+            &speech
+                .iter()
+                .map(|&(start, end)| SpeechSpan { start, end })
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -1373,6 +1572,114 @@ mod tests {
 
     fn span(start: usize, end: usize) -> SpeechSpan {
         SpeechSpan { start, end }
+    }
+
+    fn part(start: f64, end: f64, recognition: Option<Recognition>) -> RecognitionPart {
+        RecognitionPart {
+            start,
+            end,
+            lead_in: 0.0,
+            recognition,
+        }
+    }
+
+    #[test]
+    fn missing_parts_report_only_detected_speech_and_keep_confirmed_silence() {
+        let merged = request(0, 10 * S, 0, &[(0, 2 * S), (8 * S, 10 * S)]);
+        let threshold = Some(Duration::from_secs(1));
+        let parts = vec![
+            part(0., 2., Some(Recognition::text("first"))),
+            part(2., 6., None),
+            part(6., 10., Some(Recognition::default())),
+        ];
+        let (segments, gaps) = merged.recovered(parts, threshold).unwrap();
+        assert_eq!(gaps, []);
+        assert_eq!(segments[0].text, "first");
+        let parts = vec![
+            part(0., 1., Some(Recognition::text("first"))),
+            part(1., 9., None),
+            part(9., 10., Some(Recognition::text("last"))),
+        ];
+        let (_, gaps) = merged.recovered(parts, threshold).unwrap();
+        assert_eq!(
+            gaps.iter().map(|g| (g.start, g.end)).collect::<Vec<_>>(),
+            [(1., 2.), (8., 9.)]
+        );
+        let result = Recovery {
+            speech: merged.speech,
+            gaps,
+        }
+        .finish(Vec::new());
+        assert_eq!(result.speech_duration, Duration::from_secs(4));
+        assert_eq!(result.unresolved_duration, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn custom_spans_and_resends_stay_within_real_audio() {
+        let source = span(S, 5 * S);
+        let request = Request::new(
+            3,
+            source,
+            &vec![0; 2 * S],
+            Some(Padding::silence(Duration::from_secs(1))),
+            RequestKind::Chunk,
+            &[source],
+        );
+        assert_eq!((request.chunk.start, request.chunk.end), (1., 3.));
+        assert_eq!(request.speech, [span(S, 3 * S)]);
+        let resend = request.resend(span(2 * S, 4 * S), None);
+        assert_eq!(resend.speech, [span(2 * S, 3 * S)]);
+        assert_eq!(resend.chunk.samples.len(), S);
+    }
+
+    #[test]
+    fn malformed_recognition_parts_report_the_failing_chunk() {
+        let request = request(S, 2 * S, 0, &[(S, 3 * S)]);
+        for parts in [
+            vec![],
+            vec![part(0., 3., None)],
+            vec![part(1., 2., None)],
+            vec![part(1., 1., None), part(1., 3., None)],
+            vec![part(1., 1.5, None), part(2., 3., None)],
+            vec![part(1., f64::NAN, None)],
+            vec![RecognitionPart {
+                lead_in: -1.,
+                ..part(1., 3., None)
+            }],
+            vec![RecognitionPart {
+                lead_in: f64::INFINITY,
+                ..part(1., 3., None)
+            }],
+        ] {
+            let error = request.recovered(parts, None).unwrap_err();
+            assert!(matches!(
+                error,
+                Error::Recognition {
+                    index: 3,
+                    start: 1.,
+                    end: 3.,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn gap_recovery_rejects_skip_before_decoding() {
+        let engine = ChunkedTranscriber::new(
+            crate::segment::FixedWindows::new(Duration::from_secs(3)).unwrap(),
+            NoopRecognizer,
+            ChunkOptions {
+                on_error: OnChunkError::Skip,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let error = engine
+            .transcribe_with_gaps(Path::new("unused"), &crate::NoProgress)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Config(_)));
     }
 
     #[test]
